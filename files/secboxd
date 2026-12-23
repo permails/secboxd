@@ -732,11 +732,45 @@ function build_nft_init(cfg, net, feed_targets) {
 		`\t}\n`;
 
 	let verdict = cfg.ban_blockpolicy == 'reject' ? 'goto _reject' : 'drop';
-	let log_pre = cfg.ban_logprerouting == '1' ? `${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/prerouting/drop: " ` : '';
-	let log_in = cfg.ban_loginbound == '1' ? `${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/inbound/${cfg.ban_blockpolicy}: " ` : '';
-	let log_out = cfg.ban_logoutbound == '1' ? `${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/outbound/reject: " ` : '';
-	let log_allow = (cfg.ban_allowlistonly == '1' && cfg.ban_monitorallowed == '1')
-		? `${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/allowed/monitor: " ` : '';
+	let use_log_pre = cfg.ban_logprerouting == '1';
+	let use_log_in = cfg.ban_loginbound == '1';
+	let use_log_out = cfg.ban_logoutbound == '1';
+	let use_log_allow = (cfg.ban_allowlistonly == '1' && cfg.ban_monitorallowed == '1');
+
+	if (use_log_pre) {
+		s += `\tchain _pre_drop {\n` +
+			`\t\t${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/prerouting/drop: "\n` +
+			`\t\tdrop\n` +
+			`\t}\n`;
+	}
+	if (use_log_in) {
+		s += `\tchain _in_drop {\n` +
+			`\t\t${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/inbound/${cfg.ban_blockpolicy}: "\n` +
+			`\t\t${verdict}\n` +
+			`\t}\n`;
+	}
+	if (use_log_out) {
+		s += `\tchain _out_reject {\n` +
+			`\t\t${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/outbound/reject: "\n` +
+			`\t\tgoto _reject\n` +
+			`\t}\n` +
+			`\tchain _out_drop {\n` +
+			`\t\t${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/outbound/drop: "\n` +
+			`\t\tdrop\n` +
+			`\t}\n`;
+	}
+	if (use_log_allow) {
+		s += `\tchain _allow_ret {\n` +
+			`\t\t${log_limit}log level ${cfg.ban_nftloglevel} prefix "secbox/allowed/monitor: "\n` +
+			`\t\treturn\n` +
+			`\t}\n`;
+	}
+
+	let pre_act = use_log_pre ? 'goto _pre_drop' : 'drop';
+	let in_act = use_log_in ? 'goto _in_drop' : verdict;
+	let out_act = use_log_out ? 'goto _out_reject' : 'goto _reject';
+	let out_drop_act = use_log_out ? 'goto _out_drop' : 'drop';
+	let allow_act = use_log_allow ? 'goto _allow_ret' : 'return';
 	let allowflag_rules = parse_allowflag_rules(cfg.ban_allowflag);
 
 	/* wan-input */
@@ -744,40 +778,40 @@ function build_nft_init(cfg, net, feed_targets) {
 		`\t\ttype filter hook input priority ${prio}; policy accept;\n`;
 	if (devs) {
 		s += `\t\tiifname != { ${devs} } return\n`;
-		s += `\t\tct state invalid ${log_pre}counter drop comment "ct-invalid"\n`;
-		s += `\t\ttcp flags & (fin|syn|rst|psh|ack|urg) == (fin|syn|rst|psh|ack|urg) ${log_pre}counter drop comment "tcp-invalid"\n`;
-		s += `\t\ttcp flags & (fin|syn) == (fin|syn) ${log_pre}counter drop comment "tcp-invalid"\n`;
+		s += `\t\tct state invalid counter ${pre_act} comment "ct-invalid"\n`;
+		s += `\t\ttcp flags & (fin|syn|rst|psh|ack|urg) == (fin|syn|rst|psh|ack|urg) counter ${pre_act} comment "tcp-invalid"\n`;
+		s += `\t\ttcp flags & (fin|syn) == (fin|syn) counter ${pre_act} comment "tcp-invalid"\n`;
 		s += `\t\tct state established,related return\n`;
 		if (cfg.ban_icmplimit > 0)
-			s += `\t\tmeta l4proto { icmp, ipv6-icmp } limit rate over ${cfg.ban_icmplimit}/second ${log_pre}counter drop comment "icmp-flood"\n`;
+			s += `\t\tmeta l4proto { icmp, ipv6-icmp } limit rate over ${cfg.ban_icmplimit}/second counter ${pre_act} comment "icmp-flood"\n`;
 		if (cfg.ban_synlimit > 0)
-			s += `\t\ttcp flags & (fin|syn|rst|ack) == syn limit rate over ${cfg.ban_synlimit}/second ${log_pre}counter drop comment "syn-flood"\n`;
+			s += `\t\ttcp flags & (fin|syn|rst|ack) == syn limit rate over ${cfg.ban_synlimit}/second counter ${pre_act} comment "syn-flood"\n`;
 		if (cfg.ban_udplimit > 0)
-			s += `\t\tmeta l4proto udp limit rate over ${cfg.ban_udplimit}/second ${log_pre}counter drop comment "udp-flood"\n`;
+			s += `\t\tmeta l4proto udp limit rate over ${cfg.ban_udplimit}/second counter ${pre_act} comment "udp-flood"\n`;
 		if (cfg.ban_bcp38 == '1' && net.protov4) {
 			let wan_priv_excl = [];
 			for (let u in net.uplinks) {
 				if (index(u, ':') < 0 && is_private_or_reserved(u)) push(wan_priv_excl, u);
 			}
 			let excl = length(wan_priv_excl) ? ` ip saddr != { ${join(', ', wan_priv_excl)} }` : '';
-			s += `\t\tip saddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }${excl} ${log_pre}counter drop comment "bcp38"\n`;
+			s += `\t\tip saddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }${excl} counter ${pre_act} comment "bcp38"\n`;
 		}
 		for (let ar in allowflag_rules)
 			s += `\t\t${ar}\n`;
-		if (net.protov4) s += `\t\tip saddr @allowlist.v4 ${log_allow}counter return\n`;
-		if (net.protov6) s += `\t\tip6 saddr @allowlist.v6 ${log_allow}counter return\n`;
-		s += `\t\tether saddr @allowlist.4MAC ${log_allow}counter return\n`;
+		if (net.protov4) s += `\t\tip saddr @allowlist.v4 counter ${allow_act}\n`;
+		if (net.protov6) s += `\t\tip6 saddr @allowlist.v6 counter ${allow_act}\n`;
+		s += `\t\tether saddr @allowlist.4MAC counter ${allow_act}\n`;
 		if (cfg.ban_allowlistonly == '1') {
-			s += `\t\t${log_in}counter ${verdict}\n`;
+			s += `\t\tcounter ${in_act}\n`;
 		} else {
-			if (net.protov4) s += `\t\tip saddr @blocklist.v4 ${log_in}counter ${verdict}\n`;
-			if (net.protov6) s += `\t\tip6 saddr @blocklist.v6 ${log_in}counter ${verdict}\n`;
-			s += `\t\tether saddr @blocklist.4MAC ${log_in}counter ${verdict}\n`;
+			if (net.protov4) s += `\t\tip saddr @blocklist.v4 counter ${in_act}\n`;
+			if (net.protov6) s += `\t\tip6 saddr @blocklist.v6 counter ${in_act}\n`;
+			s += `\t\tether saddr @blocklist.4MAC counter ${in_act}\n`;
 			for (let ft in (feed_targets ?? [])) {
 				if (ft.chain != 'in' && ft.chain != 'inout') continue;
 				for (let pc in parse_port_clauses(ft.flag)) {
-					if (net.protov4) s += `\t\tip saddr @${ft.set_base}.v4 ${pc}${log_in}counter ${verdict}\n`;
-					if (net.protov6) s += `\t\tip6 saddr @${ft.set_base}.v6 ${pc}${log_in}counter ${verdict}\n`;
+					if (net.protov4) s += `\t\tip saddr @${ft.set_base}.v4 ${pc}counter ${in_act}\n`;
+					if (net.protov6) s += `\t\tip6 saddr @${ft.set_base}.v6 ${pc}counter ${in_act}\n`;
 				}
 			}
 		}
@@ -792,18 +826,18 @@ function build_nft_init(cfg, net, feed_targets) {
 		s += `\t\tct state established,related return\n`;
 		for (let ar in allowflag_rules)
 			s += `\t\t${ar}\n`;
-		if (net.protov4) s += `\t\tip saddr @allowlist.v4 ${log_allow}counter return\n`;
-		if (net.protov6) s += `\t\tip6 saddr @allowlist.v6 ${log_allow}counter return\n`;
+		if (net.protov4) s += `\t\tip saddr @allowlist.v4 counter ${allow_act}\n`;
+		if (net.protov6) s += `\t\tip6 saddr @allowlist.v6 counter ${allow_act}\n`;
 		if (cfg.ban_allowlistonly == '1') {
-			s += `\t\t${log_in}counter ${verdict}\n`;
+			s += `\t\tcounter ${in_act}\n`;
 		} else {
-			if (net.protov4) s += `\t\tip saddr @blocklist.v4 ${log_in}counter ${verdict}\n`;
-			if (net.protov6) s += `\t\tip6 saddr @blocklist.v6 ${log_in}counter ${verdict}\n`;
+			if (net.protov4) s += `\t\tip saddr @blocklist.v4 counter ${in_act}\n`;
+			if (net.protov6) s += `\t\tip6 saddr @blocklist.v6 counter ${in_act}\n`;
 			for (let ft in (feed_targets ?? [])) {
 				if (ft.chain != 'in' && ft.chain != 'inout') continue;
 				for (let pc in parse_port_clauses(ft.flag)) {
-					if (net.protov4) s += `\t\tip saddr @${ft.set_base}.v4 ${pc}${log_in}counter ${verdict}\n`;
-					if (net.protov6) s += `\t\tip6 saddr @${ft.set_base}.v6 ${pc}${log_in}counter ${verdict}\n`;
+					if (net.protov4) s += `\t\tip saddr @${ft.set_base}.v4 ${pc}counter ${in_act}\n`;
+					if (net.protov6) s += `\t\tip6 saddr @${ft.set_base}.v6 ${pc}counter ${in_act}\n`;
 				}
 			}
 		}
@@ -819,23 +853,23 @@ function build_nft_init(cfg, net, feed_targets) {
 	}
 	if (length(cfg.ban_vlanblock) > 0) {
 		let vb = join(', ', map(cfg.ban_vlanblock, v => `"${v}"`));
-		s += `\t\tiifname { ${vb} } ${log_out}counter drop comment "vlanblock"\n`;
+		s += `\t\tiifname { ${vb} } counter ${out_drop_act} comment "vlanblock"\n`;
 	}
 	if (devs) {
 		s += `\t\toifname != { ${devs} } return\n`;
 		s += `\t\tct state established,related return\n`;
-		if (net.protov4) s += `\t\tip daddr @allowlist.v4 ${log_allow}counter return\n`;
-		if (net.protov6) s += `\t\tip6 daddr @allowlist.v6 ${log_allow}counter return\n`;
+		if (net.protov4) s += `\t\tip daddr @allowlist.v4 counter ${allow_act}\n`;
+		if (net.protov6) s += `\t\tip6 daddr @allowlist.v6 counter ${allow_act}\n`;
 		if (cfg.ban_allowlistonly == '1') {
-			s += `\t\t${log_out}counter goto _reject\n`;
+			s += `\t\tcounter ${out_act}\n`;
 		} else {
-			if (net.protov4) s += `\t\tip daddr @blocklist.v4 ${log_out}counter goto _reject\n`;
-			if (net.protov6) s += `\t\tip6 daddr @blocklist.v6 ${log_out}counter goto _reject\n`;
+			if (net.protov4) s += `\t\tip daddr @blocklist.v4 counter ${out_act}\n`;
+			if (net.protov6) s += `\t\tip6 daddr @blocklist.v6 counter ${out_act}\n`;
 			for (let ft in (feed_targets ?? [])) {
 				if (ft.chain != 'out' && ft.chain != 'inout') continue;
 				for (let pc in parse_port_clauses(ft.flag)) {
-					if (net.protov4) s += `\t\tip daddr @${ft.set_base}.v4 ${pc}${log_out}counter goto _reject\n`;
-					if (net.protov6) s += `\t\tip6 daddr @${ft.set_base}.v6 ${pc}${log_out}counter goto _reject\n`;
+					if (net.protov4) s += `\t\tip daddr @${ft.set_base}.v4 ${pc}counter ${out_act}\n`;
+					if (net.protov6) s += `\t\tip6 daddr @${ft.set_base}.v6 ${pc}counter ${out_act}\n`;
 				}
 			}
 		}
@@ -1058,14 +1092,17 @@ function update_stats() {
 
 	let pkts = 0;
 	let bytes = 0;
+	const block_targets = ['_reject', '_pre_drop', '_in_drop', '_out_reject', '_out_drop'];
 	for (let r in td.rules) {
 		if (type(r.expr) != 'array') continue;
+		if (r.chain && index(block_targets, r.chain) >= 0) continue;
 		let is_block = false;
 		let cnt = null;
 		for (let ex in r.expr) {
 			if (ex.counter) cnt = ex.counter;
 			if (exists(ex, 'drop') || exists(ex, 'reject')) is_block = true;
-			else if ((ex.jump && ex.jump.target == '_reject') || (ex.goto && ex.goto.target == '_reject')) is_block = true;
+			else if ((ex.jump && index(block_targets, ex.jump.target) >= 0) ||
+				(ex.goto && index(block_targets, ex.goto.target) >= 0)) is_block = true;
 		}
 		if (is_block && cnt) {
 			pkts += int(cnt.packets ?? 0);
@@ -1191,53 +1228,174 @@ function build_fetch_cmd(cfg, url, out_file, is_gz, warn_file, label) {
 	return `${pipe} 2>/dev/null || echo ${sh_quote(label)} >> ${sh_quote(warn_file)}`;
 }
 
-function refresh_ddns_list(feed, domains) {
+function norm_host_ip(ip) {
+	let s = lc(trim(ip ?? ''));
+	if (substr(s, -3) == '/32') return substr(s, 0, length(s) - 3);
+	if (substr(s, -4) == '/128') return substr(s, 0, length(s) - 4);
+	return s;
+}
+
+function collect_protected_ips(feed, list_c, remote_allow) {
+	let pv4 = {};
+	let pv6 = {};
+	let extra_doms = [];
+	for (let ip in (list_c.v4 ?? [])) pv4[norm_host_ip(ip)] = true;
+	for (let ip in (list_c.v6 ?? [])) pv6[norm_host_ip(ip)] = true;
+
+	if (feed == 'allowlist') {
+		if (state.cfg.ban_autoallowlist == '1' && state.cfg.ban_autoallowuplink != 'disable') {
+			for (let u in (state.active_uplink ?? [])) {
+				let nu = norm_host_ip(u);
+				if (index(nu, ':') >= 0) pv6[nu] = true;
+				else pv4[nu] = true;
+			}
+		}
+		let ra = remote_allow;
+		if (!ra && length(state.cfg.ban_allowurl ?? []) > 0) {
+			let raw = read_file_safe(`${get_cache_dir(state.cfg)}/allowurl.txt`);
+			if (raw) ra = parse_feed_ips(raw);
+		}
+		if (ra) {
+			for (let ip in (ra.v4 ?? [])) pv4[norm_host_ip(ip)] = true;
+			for (let ip in (ra.v6 ?? [])) pv6[norm_host_ip(ip)] = true;
+			for (let dm in (ra.domains ?? [])) push(extra_doms, dm);
+		}
+	} else if (feed == 'blocklist') {
+		let now = time();
+		let ttl_secs = parse_expiry_secs(state.cfg.ban_nftexpiry);
+		for (let ab in keys(state.auto_blocked)) {
+			let banned_at = int(state.auto_blocked[ab] ?? now);
+			if (ttl_secs > 0 && (ttl_secs - (now - banned_at)) <= 0) continue;
+			let nab = norm_host_ip(ab);
+			if (index(nab, ':') >= 0) pv6[nab] = true;
+			else pv4[nab] = true;
+		}
+	}
+	return { v4: pv4, v6: pv6, extra_domains: extra_doms };
+}
+
+function safe_nft_delete_elements(set_name, candidates, existing_map) {
+	let to_del = [];
+	for (let ip in candidates) {
+		if (ip in existing_map) push(to_del, ip);
+	}
+	if (!length(to_del)) return 0;
+	let rc = nft_exec(`delete element inet secbox ${set_name} { ${join(', ', to_del)} }\n`, state.cfg.ban_nftretry);
+	if (rc == 0) return length(to_del);
+	let deleted = 0;
+	for (let ip in to_del) {
+		if (nft_exec(`delete element inet secbox ${set_name} { ${ip} }\n`, 1) == 0)
+			deleted++;
+	}
+	return deleted;
+}
+
+function refresh_ddns_list(feed, domains, protected_v4, protected_v6) {
 	let cache = state.ddns_cache[feed] ?? {};
 	let next_cache = {};
-	let add_v4 = [];
-	let add_v6 = [];
-	let del_v4 = [];
-	let del_v6 = [];
+	let keep_v4 = {};
+	let keep_v6 = {};
+	for (let k in keys(protected_v4 ?? {})) keep_v4[k] = true;
+	for (let k in keys(protected_v6 ?? {})) keep_v6[k] = true;
 
 	for (let dom in domains) {
 		let res = resolve_domain(dom, state.cfg.ban_resolver);
 		next_cache[dom] = res;
+		for (let ip in res.v4) keep_v4[norm_host_ip(ip)] = true;
+		for (let ip in res.v6) keep_v6[norm_host_ip(ip)] = true;
+	}
+
+	let add_v4 = [];
+	let add_v6 = [];
+	let seen_add_v4 = {};
+	let seen_add_v6 = {};
+	let del_v4 = [];
+	let del_v6 = [];
+	let seen_del_v4 = {};
+	let seen_del_v6 = {};
+
+	for (let dom in domains) {
+		let res = next_cache[dom];
 		let old = cache[dom] ?? { v4: [], v6: [] };
 		for (let ip in res.v4) {
-			if (!(ip in old.v4)) push(add_v4, ip);
+			if (!(ip in old.v4) && !(ip in seen_add_v4)) {
+				seen_add_v4[ip] = true;
+				push(add_v4, ip);
+			}
 		}
 		for (let ip in old.v4) {
-			if (!(ip in res.v4)) push(del_v4, ip);
+			let nip = norm_host_ip(ip);
+			if (!(ip in res.v4) && !(nip in keep_v4) && !(ip in seen_del_v4)) {
+				seen_del_v4[ip] = true;
+				push(del_v4, ip);
+			}
 		}
 		for (let ip in res.v6) {
-			if (!(ip in old.v6)) push(add_v6, ip);
+			if (!(ip in old.v6) && !(ip in seen_add_v6)) {
+				seen_add_v6[ip] = true;
+				push(add_v6, ip);
+			}
 		}
 		for (let ip in old.v6) {
-			if (!(ip in res.v6)) push(del_v6, ip);
+			let nip = norm_host_ip(ip);
+			if (!(ip in res.v6) && !(nip in keep_v6) && !(ip in seen_del_v6)) {
+				seen_del_v6[ip] = true;
+				push(del_v6, ip);
+			}
 		}
 	}
 
 	for (let dom in keys(cache)) {
 		if (!(dom in next_cache)) {
-			for (let ip in cache[dom].v4) push(del_v4, ip);
-			for (let ip in cache[dom].v6) push(del_v6, ip);
+			for (let ip in cache[dom].v4) {
+				let nip = norm_host_ip(ip);
+				if (!(nip in keep_v4) && !(ip in seen_del_v4)) {
+					seen_del_v4[ip] = true;
+					push(del_v4, ip);
+				}
+			}
+			for (let ip in cache[dom].v6) {
+				let nip = norm_host_ip(ip);
+				if (!(nip in keep_v6) && !(ip in seen_del_v6)) {
+					seen_del_v6[ip] = true;
+					push(del_v6, ip);
+				}
+			}
 		}
 	}
 
 	state.ddns_cache[feed] = next_cache;
 
-	let cmd = '';
-	if (length(del_v4)) cmd += `delete element inet secbox ${feed}.v4 { ${join(', ', del_v4)} }\n`;
-	if (length(del_v6)) cmd += `delete element inet secbox ${feed}.v6 { ${join(', ', del_v6)} }\n`;
-	if (length(add_v4)) cmd += `add element inet secbox ${feed}.v4 { ${join(', ', add_v4)} }\n`;
-	if (length(add_v6)) cmd += `add element inet secbox ${feed}.v6 { ${join(', ', add_v6)} }\n`;
+	let deleted_v4 = 0;
+	let deleted_v6 = 0;
+	if (state.status == 'active' || state.status == 'processing') {
+		let add_cmd = '';
+		if (length(add_v4)) add_cmd += `add element inet secbox ${feed}.v4 { ${join(', ', add_v4)} }\n`;
+		if (length(add_v6)) add_cmd += `add element inet secbox ${feed}.v6 { ${join(', ', add_v6)} }\n`;
+		if (add_cmd) nft_exec(add_cmd, state.cfg.ban_nftretry);
 
-	if (cmd) {
-		nft_exec(cmd, state.cfg.ban_nftretry);
-		log_info(sprintf('DDNS refresh [%s]: +%d/-%d v4, +%d/-%d v6',
-			feed, length(add_v4), length(del_v4), length(add_v6), length(del_v6)));
+		if (length(del_v4) || length(del_v6)) {
+			let existing_v4 = {};
+			let existing_v6 = {};
+			for (let s in get_nft_sets()) {
+				if (s.name != `${feed}.v4` && s.name != `${feed}.v6`) continue;
+				if (type(s.elem) != 'array') continue;
+				let target = (s.name == `${feed}.v4`) ? existing_v4 : existing_v6;
+				for (let el in s.elem) {
+					let pe = parse_nft_element(el);
+					if (pe.val) target[lc(pe.val)] = true;
+				}
+			}
+			if (length(del_v4)) deleted_v4 = safe_nft_delete_elements(`${feed}.v4`, del_v4, existing_v4);
+			if (length(del_v6)) deleted_v6 = safe_nft_delete_elements(`${feed}.v6`, del_v6, existing_v6);
+		}
 	}
-	return { add_v4: length(add_v4), del_v4: length(del_v4), add_v6: length(add_v6), del_v6: length(del_v6) };
+
+	if (length(add_v4) || deleted_v4 || length(add_v6) || deleted_v6) {
+		log_info(sprintf('DDNS refresh [%s]: +%d/-%d v4, +%d/-%d v6',
+			feed, length(add_v4), deleted_v4, length(add_v6), deleted_v6));
+	}
+	return { add_v4: length(add_v4), del_v4: deleted_v4, add_v6: length(add_v6), del_v6: deleted_v6 };
 }
 
 function reload_local_sets() {
@@ -1303,13 +1461,15 @@ function reload_local_sets() {
 
 	state.ddns_cache = { allowlist: {}, blocklist: {} };
 	if (state.cfg.ban_autoallowlist == '1') {
-		refresh_ddns_list('allowlist', allow_c.domains);
+		let ap = collect_protected_ips('allowlist', allow_c, remote_allow);
+		refresh_ddns_list('allowlist', allow_c.domains, ap.v4, ap.v6);
 		for (let dom in keys(state.ddns_cache.allowlist)) {
 			auto_allow_cnt += length(state.ddns_cache.allowlist[dom].v4) + length(state.ddns_cache.allowlist[dom].v6);
 		}
 	}
 	if (state.cfg.ban_autoblocklist == '1') {
-		refresh_ddns_list('blocklist', block_c.domains);
+		let bp = collect_protected_ips('blocklist', block_c, null);
+		refresh_ddns_list('blocklist', block_c.domains, bp.v4, bp.v6);
 	}
 	state.autoadd_allow = auto_allow_cnt;
 	state.autoadd_block = length(keys(state.auto_blocked));
@@ -1543,10 +1703,19 @@ function apply_service(mode, force_enable) {
 
 function ddns_tick(force) {
 	if (force || (state.status == 'active' && state.cfg.ban_ddns_interval > 0)) {
-		let allow_c = classify_rules(parse_rule_file(ALLOW_FILE));
-		let block_c = classify_rules(parse_rule_file(BLOCK_FILE));
-		refresh_ddns_list('allowlist', allow_c.domains);
-		refresh_ddns_list('blocklist', block_c.domains);
+		if (state.cfg.ban_autoallowlist == '1') {
+			let allow_c = classify_rules(parse_rule_file(ALLOW_FILE));
+			let ap = collect_protected_ips('allowlist', allow_c, null);
+			for (let dm in ap.extra_domains) {
+				if (!(dm in allow_c.domains)) push(allow_c.domains, dm);
+			}
+			refresh_ddns_list('allowlist', allow_c.domains, ap.v4, ap.v6);
+		}
+		if (state.cfg.ban_autoblocklist == '1') {
+			let block_c = classify_rules(parse_rule_file(BLOCK_FILE));
+			let bp = collect_protected_ips('blocklist', block_c, null);
+			refresh_ddns_list('blocklist', block_c.domains, bp.v4, bp.v6);
+		}
 		if (state.status == 'active')
 			update_stats();
 	}
