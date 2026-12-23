@@ -57,6 +57,9 @@ define Package/secboxd/install
 	$(INSTALL_CONF) ./files/secbox.countries $(1)/etc/secbox/secbox.countries
 	$(INSTALL_CONF) ./files/secbox.feeds $(1)/etc/secbox/secbox.feeds
 	$(INSTALL_CONF) ./files/secbox.custom.feeds $(1)/etc/secbox/secbox.custom.feeds
+
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/90-secboxd-enable $(1)/etc/uci-defaults/90-secboxd-enable
 endef
 
 $(eval $(call BuildPackage,secboxd))
