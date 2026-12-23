@@ -110,7 +110,7 @@ function validate_fetchparm(parm) {
 }
 
 function validate_http_url(u) {
-	return match(u ?? '', /^https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!$&'()*+,;=%-]+$/) != null;
+	return match(u ?? '', /^https?:\/\/[A-Za-z0-9._~:\/?#=@!*+,;%&-]+$/) != null;
 }
 
 function validate_basedir(d) {
@@ -146,7 +146,7 @@ function validate_nft_loglevel(l) {
 function validate_nft_expiry(e) {
 	let s = trim(e ?? '');
 	if (!s) return '';
-	return match(s, /^[0-9]+[smhd]$/) != null ? s : '1d';
+	return match(s, /^[0-9]+[smhd]$/) != null ? s : '7d';
 }
 
 function parse_expiry_secs(exp) {
@@ -176,8 +176,8 @@ function load_config() {
 		ban_enabled: g.ban_enabled ?? '0',
 		ban_debug: g.ban_debug ?? '0',
 		ban_autodetect: g.ban_autodetect ?? '1',
-		ban_protov4: g.ban_protov4 ?? '0',
-		ban_protov6: g.ban_protov6 ?? '0',
+		ban_protov4: g.ban_protov4 ?? '1',
+		ban_protov6: g.ban_protov6 ?? '1',
 		ban_dev: validate_ifname_list(to_list(g.ban_dev)),
 		ban_ifv4: validate_ifname_list(to_list(g.ban_ifv4)),
 		ban_ifv6: validate_ifname_list(to_list(g.ban_ifv6)),
@@ -215,6 +215,12 @@ function load_config() {
 		ban_logburstlimit: int(g.ban_logburstlimit ?? 5),
 		ban_logreadfile: validate_logreadfile(g.ban_logreadfile),
 		ban_logterm: to_raw_list(g.ban_logterm),
+		ban_logterm_re: map(filter(to_raw_list(g.ban_logterm), t => trim(t) != ''), function (t) {
+			let pat = trim(t);
+			let re = null;
+			try { re = regexp(pat); } catch (e) { re = null; }
+			return { raw: pat, re };
+		}),
 		ban_feed: to_list(g.ban_feed),
 		ban_country: to_list(g.ban_country),
 		ban_countrysplit: g.ban_countrysplit ?? '0',
@@ -226,7 +232,7 @@ function load_config() {
 		ban_autoallowuplink: g.ban_autoallowuplink ?? 'subnet',
 		ban_autoblocklist: g.ban_autoblocklist ?? '1',
 		ban_autoblocksubnet: g.ban_autoblocksubnet ?? '0',
-		ban_nftexpiry: validate_nft_expiry(g.ban_nftexpiry ?? '1d'),
+		ban_nftexpiry: validate_nft_expiry(g.ban_nftexpiry ?? '7d'),
 		ban_allowlistonly: g.ban_allowlistonly ?? '0',
 		ban_monitorallowed: g.ban_monitorallowed ?? '0',
 		ban_feedin: to_list(g.ban_feedin),
@@ -696,7 +702,7 @@ function parse_allowflag_rules(flag_str) {
 function build_nft_init(cfg, net, feed_targets) {
 	let prio = cfg.ban_nftpriority;
 	let policy = cfg.ban_nftpolicy;
-	let cnt = cfg.ban_nftcount == '1' ? ' counter' : '';
+	let cnt = cfg.ban_nftcount == '1' ? ' counter;' : '';
 	let devs = length(net.wan_devs) ? join(', ', map(net.wan_devs, d => `"${d}"`)) : '';
 	let expiry_flag = cfg.ban_nftexpiry ? 'flags interval, timeout;' : 'flags interval;';
 	let log_limit = cfg.ban_logratelimit > 0 ? `limit rate ${cfg.ban_logratelimit}/second burst ${cfg.ban_logburstlimit} packets ` : '';
@@ -1026,7 +1032,9 @@ let state = {
 	last_log_id: 0,
 	log_windows: {},
 	auto_blocked: {},
-	fetch_running: false
+	fetch_running: false,
+	last_error: '',
+	last_warning: ''
 };
 
 function update_stats() {
@@ -1139,17 +1147,21 @@ function load_cached_feed_sets(cache_dir) {
 		if (state.cfg.ban_autodetect == '1' || state.cfg.ban_protov4 == '1') {
 			let r4 = read_file_safe(`${cache_dir}/${ft.set_base}.v4.txt`);
 			if (r4) {
-				let lines = filter(split(r4, '\n'), x => trim(x) != '');
-				nft_exec(`flush set inet secbox ${ft.set_base}.v4\n`, state.cfg.ban_nftretry);
-				load_set_elements(`${ft.set_base}.v4`, lines, null, skip_dedup);
+				let lines = filter(map(split(r4, '\n'), x => trim(x)), x => x != '' && is_ipv4(x));
+				if (length(lines) > 0) {
+					nft_exec(`flush set inet secbox ${ft.set_base}.v4\n`, state.cfg.ban_nftretry);
+					load_set_elements(`${ft.set_base}.v4`, lines, null, skip_dedup);
+				}
 			}
 		}
 		if (state.cfg.ban_autodetect == '1' || state.cfg.ban_protov6 == '1') {
 			let r6 = read_file_safe(`${cache_dir}/${ft.set_base}.v6.txt`);
 			if (r6) {
-				let lines = filter(split(r6, '\n'), x => trim(x) != '');
-				nft_exec(`flush set inet secbox ${ft.set_base}.v6\n`, state.cfg.ban_nftretry);
-				load_set_elements(`${ft.set_base}.v6`, lines, null, skip_dedup);
+				let lines = filter(map(split(r6, '\n'), x => trim(x)), x => x != '' && is_ipv6(x));
+				if (length(lines) > 0) {
+					nft_exec(`flush set inet secbox ${ft.set_base}.v6\n`, state.cfg.ban_nftretry);
+					load_set_elements(`${ft.set_base}.v6`, lines, null, skip_dedup);
+				}
 			}
 		}
 	}
@@ -1157,7 +1169,7 @@ function load_cached_feed_sets(cache_dir) {
 	return { v4: extra_allow_v4, v6: extra_allow_v6, domains: extra_allow_dom };
 }
 
-function build_fetch_cmd(cfg, url, out_file, is_gz) {
+function build_fetch_cmd(cfg, url, out_file, is_gz, warn_file, label) {
 	let tool = cfg.ban_fetchcmd;
 	let retry = cfg.ban_fetchretry;
 	let insec = cfg.ban_fetchinsecure == '1';
@@ -1165,112 +1177,18 @@ function build_fetch_cmd(cfg, url, out_file, is_gz) {
 	if (cfg.ban_fetchparm) {
 		cmd = `${tool} ${cfg.ban_fetchparm} - ${sh_quote(url)}`;
 	} else if (tool == 'curl') {
-		cmd = `curl -fsSL --connect-timeout 8 --max-time 30 --retry ${retry}${insec ? ' -k' : ''} ${sh_quote(url)}`;
+		cmd = `curl -fsSL --connect-timeout 10 --max-time 60 --retry ${retry}${insec ? ' -k' : ''} ${sh_quote(url)}`;
 	} else if (tool == 'wget') {
-		cmd = `wget -qO- --timeout=20 --tries=${retry}${insec ? ' --no-check-certificate' : ''} ${sh_quote(url)}`;
+		cmd = `wget -qO- --timeout=30 --tries=${retry}${insec ? ' --no-check-certificate' : ''} ${sh_quote(url)}`;
 	} else if (tool == 'aria2c') {
-		cmd = `aria2c --quiet=true --timeout=20 --max-tries=${retry}${insec ? ' --check-certificate=false' : ''} -o - ${sh_quote(url)}`;
+		cmd = `aria2c --quiet=true --timeout=30 --max-tries=${retry}${insec ? ' --check-certificate=false' : ''} -o - ${sh_quote(url)}`;
 	} else {
-		cmd = `uclient-fetch -qO- -T 20${insec ? ' --no-check-certificate' : ''} ${sh_quote(url)}`;
+		cmd = `uclient-fetch -qO- -T 30${insec ? ' --no-check-certificate' : ''} ${sh_quote(url)}`;
 	}
-	if (is_gz)
-		return `${cmd} | zcat >> ${sh_quote(out_file)} 2>/dev/null || true`;
-	return `${cmd} >> ${sh_quote(out_file)} 2>/dev/null || true`;
-}
-
-let fetch_poll_timer = null;
-function schedule_fetch_poll() {
-	if (fetch_poll_timer) return;
-	fetch_poll_timer = uloop.timer(2000, function () {
-		if (!state.fetch_running) {
-			fetch_poll_timer = null;
-			return;
-		}
-		let sentinel = `${get_cache_dir(state.cfg)}/.fetch_done`;
-		if (fs.stat(sentinel)) {
-			fs.unlink(sentinel);
-			state.fetch_running = false;
-			fetch_poll_timer = null;
-			if (state.status == 'active') {
-				reload_local_sets();
-				log_info(sprintf('remote feeds loaded into nftables (%s)', state.element_count));
-			}
-			return;
-		}
-		fetch_poll_timer.set(2000);
-	});
-}
-
-function launch_background_feed_fetch(force_refresh) {
-	if (state.fetch_running) return;
-	let cfg = state.cfg;
-	let cache_dir = get_cache_dir(cfg);
-	let has_remote = length(state.feed_targets) > 0 || length(cfg.ban_allowurl) > 0;
-	if (!has_remote) return;
-
-	let lines = ['#!/bin/sh'];
-	let any_job = false;
-
-	if (length(cfg.ban_allowurl) > 0) {
-		let dst = `${cache_dir}/allowurl.raw`;
-		let final_f = `${cache_dir}/allowurl.txt`;
-		if (force_refresh || !fs.stat(final_f)) {
-			any_job = true;
-			push(lines, `rm -f ${sh_quote(dst)} && : > ${sh_quote(dst)}`);
-			for (let u in cfg.ban_allowurl) {
-				let tu = trim(u);
-				if (validate_http_url(tu))
-					push(lines, build_fetch_cmd(cfg, tu, dst, index(tu, '.gz') >= 0));
-			}
-			push(lines, `mv -f ${sh_quote(dst)} ${sh_quote(final_f)}`);
-		}
-	}
-
-	for (let ft in state.feed_targets) {
-		let is_gz = index(ft.flag, 'gz') >= 0;
-		let u4s = ft.urls_4 ?? (ft.url_4 ? [ft.url_4] : []);
-		let u6s = ft.urls_6 ?? (ft.url_6 ? [ft.url_6] : []);
-		if (length(u4s) > 0) {
-			let raw4 = `${cache_dir}/${ft.set_base}.v4.raw`;
-			let txt4 = `${cache_dir}/${ft.set_base}.v4.txt`;
-			if (force_refresh || !fs.stat(txt4)) {
-				any_job = true;
-				push(lines, `rm -f ${sh_quote(raw4)} && : > ${sh_quote(raw4)}`);
-				for (let u in u4s) {
-					if (validate_http_url(u))
-						push(lines, build_fetch_cmd(cfg, u, raw4, is_gz || index(u, '.gz') >= 0));
-				}
-				push(lines, `grep -Eo '([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?' ${sh_quote(raw4)} | grep -Ev '^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|0\\.)' | sort -u > ${sh_quote(txt4)} || true`);
-				push(lines, `rm -f ${sh_quote(raw4)}`);
-			}
-		}
-		if (length(u6s) > 0) {
-			let raw6 = `${cache_dir}/${ft.set_base}.v6.raw`;
-			let txt6 = `${cache_dir}/${ft.set_base}.v6.txt`;
-			if (force_refresh || !fs.stat(txt6)) {
-				any_job = true;
-				push(lines, `rm -f ${sh_quote(raw6)} && : > ${sh_quote(raw6)}`);
-				for (let u in u6s) {
-					if (validate_http_url(u))
-						push(lines, build_fetch_cmd(cfg, u, raw6, is_gz || index(u, '.gz') >= 0));
-				}
-				push(lines, `grep -Eo '([0-9a-fA-F:]{2,})(/[0-9]{1,3})?' ${sh_quote(raw6)} | grep ':' | grep -Evi '^(::1|fe80|fc|fd|ff)' | sort -u > ${sh_quote(txt6)} || true`);
-				push(lines, `rm -f ${sh_quote(raw6)}`);
-			}
-		}
-	}
-
-	if (!any_job) return;
-	let sentinel = `${cache_dir}/.fetch_done`;
-	fs.unlink(sentinel);
-	push(lines, `touch ${sh_quote(sentinel)}`);
-
-	let script_path = `${WORK_DIR}/fetch_feeds.sh`;
-	write_file_safe(script_path, join('\n', lines) + '\n');
-	state.fetch_running = true;
-	log_info('fetching remote feeds/GeoIP/ASN in RAM cache');
-	system(['/bin/sh', '-c', `/bin/sh ${sh_quote(script_path)} >/dev/null 2>&1 &`]);
-	schedule_fetch_poll();
+	let pipe = is_gz
+		? `(${cmd} > ${sh_quote(out_file + '.gz')} && zcat ${sh_quote(out_file + '.gz')} >> ${sh_quote(out_file)}; _rc=$?; rm -f ${sh_quote(out_file + '.gz')}; [ "$_rc" -eq 0 ])`
+		: `(${cmd} >> ${sh_quote(out_file)})`;
+	return `${pipe} 2>/dev/null || echo ${sh_quote(label)} >> ${sh_quote(warn_file)}`;
 }
 
 function refresh_ddns_list(feed, domains) {
@@ -1398,6 +1316,124 @@ function reload_local_sets() {
 	update_stats();
 }
 
+let fetch_poll_timer = null;
+function schedule_fetch_poll() {
+	if (fetch_poll_timer) return;
+	fetch_poll_timer = uloop.timer(2000, function () {
+		if (!state.fetch_running) {
+			fetch_poll_timer = null;
+			return;
+		}
+		let cache_dir = get_cache_dir(state.cfg);
+		let sentinel = `${cache_dir}/.fetch_done`;
+		if (fs.stat(sentinel)) {
+			fs.unlink(sentinel);
+			let warn_f = `${cache_dir}/.fetch_warn`;
+			let warn_raw = read_file_safe(warn_f);
+			fs.unlink(warn_f);
+			let fails = [];
+			for (let w in split(warn_raw, '\n')) {
+				let tw = trim(w);
+				if (tw && !(tw in fails)) push(fails, tw);
+			}
+			state.fetch_running = false;
+			fetch_poll_timer = null;
+			if (length(fails) > 0) {
+				state.last_warning = sprintf('feed fetch failed (%s)', join(', ', fails));
+				log_err(state.last_warning);
+			} else {
+				state.last_warning = '';
+			}
+			if (state.status == 'active') {
+				reload_local_sets();
+				log_info(sprintf('remote feeds loaded into nftables (%s)', state.element_count));
+			}
+			return;
+		}
+		fetch_poll_timer.set(2000);
+	});
+}
+
+function launch_background_feed_fetch(force_refresh) {
+	if (state.fetch_running) return;
+	let cfg = state.cfg;
+	let cache_dir = get_cache_dir(cfg);
+	let has_remote = length(state.feed_targets) > 0 || length(cfg.ban_allowurl) > 0;
+	if (!has_remote) return;
+
+	let warn_f = `${cache_dir}/.fetch_warn`;
+	let lines = ['#!/bin/sh', `rm -f ${sh_quote(warn_f)}`];
+	let any_job = false;
+
+	if (length(cfg.ban_allowurl) > 0) {
+		let dst = `${cache_dir}/allowurl.raw`;
+		let final_f = `${cache_dir}/allowurl.txt`;
+		if (force_refresh || !fs.stat(final_f)) {
+			any_job = true;
+			push(lines, `rm -f ${sh_quote(dst)} && : > ${sh_quote(dst)}`);
+			for (let u in cfg.ban_allowurl) {
+				let tu = trim(u);
+				if (validate_http_url(tu))
+					push(lines, build_fetch_cmd(cfg, tu, dst, index(tu, '.gz') >= 0, warn_f, 'allowurl'));
+			}
+			push(lines, `[ -s ${sh_quote(dst)} ] && mv -f ${sh_quote(dst)} ${sh_quote(final_f)} || rm -f ${sh_quote(dst)}`);
+		}
+	}
+
+	for (let ft in state.feed_targets) {
+		let is_gz = index(ft.flag, 'gz') >= 0;
+		let u4s = ft.urls_4 ?? (ft.url_4 ? [ft.url_4] : []);
+		let u6s = ft.urls_6 ?? (ft.url_6 ? [ft.url_6] : []);
+		if (length(u4s) > 0) {
+			let raw4 = `${cache_dir}/${ft.set_base}.v4.raw`;
+			let txt4 = `${cache_dir}/${ft.set_base}.v4.txt`;
+			let tmp4 = `${txt4}.tmp`;
+			if (force_refresh || !fs.stat(txt4)) {
+				any_job = true;
+				push(lines, `rm -f ${sh_quote(raw4)} ${sh_quote(tmp4)} && : > ${sh_quote(raw4)}`);
+				for (let u in u4s) {
+					if (validate_http_url(u))
+						push(lines, build_fetch_cmd(cfg, u, raw4, is_gz || index(u, '.gz') >= 0, warn_f, `${ft.set_base}.v4`));
+				}
+				if (ft.set_base == 'bogon')
+					push(lines, `grep -Eo '([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?' ${sh_quote(raw4)} | sort -u > ${sh_quote(tmp4)} || true`);
+				else
+					push(lines, `grep -Eo '([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?' ${sh_quote(raw4)} | grep -Ev '^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|0\\.)' | sort -u > ${sh_quote(tmp4)} || true`);
+				push(lines, `[ -s ${sh_quote(tmp4)} ] && mv -f ${sh_quote(tmp4)} ${sh_quote(txt4)} || rm -f ${sh_quote(tmp4)}`);
+				push(lines, `rm -f ${sh_quote(raw4)}`);
+			}
+		}
+		if (length(u6s) > 0) {
+			let raw6 = `${cache_dir}/${ft.set_base}.v6.raw`;
+			let txt6 = `${cache_dir}/${ft.set_base}.v6.txt`;
+			let tmp6 = `${txt6}.tmp`;
+			if (force_refresh || !fs.stat(txt6)) {
+				any_job = true;
+				push(lines, `rm -f ${sh_quote(raw6)} ${sh_quote(tmp6)} && : > ${sh_quote(raw6)}`);
+				for (let u in u6s) {
+					if (validate_http_url(u))
+						push(lines, build_fetch_cmd(cfg, u, raw6, is_gz || index(u, '.gz') >= 0, warn_f, `${ft.set_base}.v6`));
+				}
+				push(lines, `grep -Eo '([0-9a-fA-F:]{2,})(/[0-9]{1,3})?' ${sh_quote(raw6)} | grep ':' | grep -Evi '^(::1|fe80|fc|fd|ff)' | sort -u > ${sh_quote(tmp6)} || true`);
+				push(lines, `[ -s ${sh_quote(tmp6)} ] && mv -f ${sh_quote(tmp6)} ${sh_quote(txt6)} || rm -f ${sh_quote(tmp6)}`);
+				push(lines, `rm -f ${sh_quote(raw6)}`);
+			}
+		}
+	}
+
+	if (!any_job) return;
+	let sentinel = `${cache_dir}/.fetch_done`;
+	fs.unlink(sentinel);
+	push(lines, `touch ${sh_quote(sentinel)}`);
+
+	let script_path = `${WORK_DIR}/fetch_feeds.sh`;
+	write_file_safe(script_path, join('\n', lines) + '\n');
+	state.fetch_running = true;
+	log_info('fetching remote feeds/GeoIP/ASN in RAM cache');
+	system(['/bin/sh', '-c', `/bin/sh ${sh_quote(script_path)} >/dev/null 2>&1 &`]);
+	schedule_fetch_poll();
+}
+
 function send_mail_notification(cfg, mode) {
 	if (cfg.ban_mailnotification != '1' || !cfg.ban_mailreceiver) return;
 	let chk = run_cmd('which msmtp');
@@ -1440,12 +1476,15 @@ function compute_active_feeds(cfg) {
 }
 
 function apply_service(mode, force_enable) {
+	state.last_error = '';
+	state.last_warning = '';
 	state.cfg = load_config();
 	if (force_enable && state.cfg.ban_enabled != '1') {
 		let cur = cursor();
 		cur.set('secbox', 'global', 'ban_enabled', '1');
 		cur.commit('secbox');
 		cur.unload();
+		system(['/bin/sh', '-c', '[ -x /etc/init.d/secbox ] && /etc/init.d/secbox enable >/dev/null 2>&1']);
 		state.cfg = load_config();
 	}
 
@@ -1484,6 +1523,7 @@ function apply_service(mode, force_enable) {
 	let rc = nft_exec(init_nft, state.cfg.ban_nftretry);
 	if (rc != 0) {
 		state.status = 'error';
+		state.last_error = 'failed to initialize inet secbox nftables table';
 		log_err('failed to initialize inet secbox nftables table');
 		return;
 	}
@@ -1579,8 +1619,8 @@ function log_monitor_tick() {
 
 		let msg = entry.msg ?? '';
 		let matched = false;
-		for (let term in state.cfg.ban_logterm) {
-			if (term && index(msg, term) >= 0) {
+		for (let item in (state.cfg.ban_logterm_re ?? [])) {
+			if (item.re ? (match(msg, item.re) != null) : (index(msg, item.raw) >= 0)) {
 				matched = true;
 				break;
 			}
@@ -1675,20 +1715,22 @@ let net_listener = conn.listener('network.interface', function (ev, msg) {
 });
 
 function lookup_geo_batch(ips) {
+	if (length(keys(state.geo_cache)) > 500) state.geo_cache = {};
 	let missing = [];
 	for (let ip in ips) {
-		if (!ip || is_private_or_reserved(ip)) continue;
+		if (!ip || is_mac(ip) || is_domain(ip)) continue;
 		let bare = split(ip, '/')[0];
-		if (!state.geo_cache[bare] && !(bare in missing) && length(missing) < 30)
+		if (!bare || is_private_or_reserved(bare)) continue;
+		if (!state.geo_cache[bare] && !(bare in missing) && length(missing) < 40)
 			push(missing, bare);
 	}
 	if (!length(missing)) return;
-	let payload = json(map(missing, ip => ({ query: ip, fields: 'status,query,countryCode,city,lat,lon,as' })));
+	let payload = sprintf('%J', map(missing, ip => ({ query: ip, fields: 'status,query,countryCode,country,city,lat,lon,as' })));
 	let req_f = `${WORK_DIR}/geo_req.json`;
 	write_file_safe(req_f, payload);
 	let cmd = state.cfg.ban_fetchcmd == 'curl'
-		? `curl -fsSL --connect-timeout 3 --max-time 6 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} http://ip-api.com/batch`
-		: `wget -qO- --timeout=5 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} http://ip-api.com/batch`;
+		? `curl -fsSL --connect-timeout 2 --max-time 4 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`
+		: `wget -qO- --timeout=4 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`;
 	let res = run_cmd(cmd);
 	if (res.code == 0 && res.stdout) {
 		try {
@@ -1702,6 +1744,18 @@ function lookup_geo_batch(ips) {
 			}
 		} catch (e) {}
 	}
+}
+
+function get_geo_info(ip) {
+	if (!ip || is_mac(ip) || is_domain(ip)) return null;
+	let bare = split(ip, '/')[0];
+	let g = bare ? state.geo_cache[bare] : null;
+	if (!g) return null;
+	return {
+		code: g.countryCode ?? '',
+		country: g.country ?? '',
+		city: g.city ?? ''
+	};
 }
 
 function build_detailed_report() {
@@ -1868,6 +1922,8 @@ function build_status_payload() {
 		blocked_bytes: state.status == 'active' ? state.blocked_bytes : 0,
 		auto_blocked_count: length(keys(state.auto_blocked)),
 		fetch_running: state.fetch_running,
+		last_error: state.last_error,
+		last_warning: state.last_warning,
 		last_run: state.last_run,
 		wan_devices: state.wan_devices,
 		wan_interfaces: state.wan_interfaces,
@@ -1923,15 +1979,19 @@ conn.publish('luci.secbox', {
 		}
 	},
 	stop: {
-		args: { ubus_rpc_session: 'string' },
-		call: function () {
-			let cur = cursor();
-			cur.set('secbox', 'global', 'ban_enabled', '0');
-			cur.commit('secbox');
-			cur.unload();
-			state.cfg = load_config();
+		args: { disable: false, ubus_rpc_session: 'string' },
+		call: function (req) {
+			if (req && req.args && req.args.disable) {
+				let cur = cursor();
+				cur.set('secbox', 'global', 'ban_enabled', '0');
+				cur.commit('secbox');
+				cur.unload();
+				state.cfg = load_config();
+			}
 			run_cmd('/usr/sbin/nft delete table inet secbox');
 			state.status = 'disabled';
+			state.last_error = '';
+			state.last_warning = '';
 			state.element_count = '0 (sets: 0)';
 			state.allow_active = 0;
 			state.block_active = 0;
@@ -2017,6 +2077,38 @@ conn.publish('luci.secbox', {
 					push(auto_list, { value: ab, banned_at: ts, remaining_secs: rem });
 				}
 			}
+			let geo_enabled = (list_name == 'blocklist' && state.cfg.ban_map == '1');
+			let geo_map = {};
+			if (geo_enabled) {
+				let q_ips = [];
+				for (let it in slice) {
+					if (is_ipv4(it.value) || is_ipv6(it.value)) push(q_ips, it.value);
+					if (it.resolved) {
+						for (let v4 in (it.resolved.v4 ?? [])) push(q_ips, v4);
+						for (let v6 in (it.resolved.v6 ?? [])) push(q_ips, v6);
+					}
+				}
+				for (let ab in auto_list) {
+					push(q_ips, ab.value);
+				}
+				if (length(q_ips) > 0) lookup_geo_batch(q_ips);
+				for (let it in slice) {
+					it.geo = get_geo_info(it.value);
+					if (it.resolved) {
+						for (let v4 in (it.resolved.v4 ?? [])) {
+							let gi = get_geo_info(v4);
+							if (gi) geo_map[v4] = gi;
+						}
+						for (let v6 in (it.resolved.v6 ?? [])) {
+							let gi = get_geo_info(v6);
+							if (gi) geo_map[v6] = gi;
+						}
+					}
+				}
+				for (let ab in auto_list) {
+					ab.geo = get_geo_info(ab.value);
+				}
+			}
 			return {
 				list: list_name,
 				total,
@@ -2024,7 +2116,9 @@ conn.publish('luci.secbox', {
 				limit,
 				items: slice,
 				uplinks: list_name == 'allowlist' ? state.active_uplink : [],
-				auto_blocked: auto_list
+				auto_blocked: auto_list,
+				geo_enabled,
+				geo_map
 			};
 		}
 	},
