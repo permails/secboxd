@@ -48,6 +48,10 @@ ubus call luci.secbox report
 
 Follows the `YY.MM` calendar versioning scheme (replacing earlier `1.26.x`, e.g., `26.11`, `26.12`), matching `PKG_VERSION` in `Makefile`, `v<YY.MM>` release tags, and `VERSION` in `secboxd`.
 
+## Acknowledgments
+
+`secboxd` is inspired by and refactored from the OpenWrt **banIP** project ([openwrt/packages/net/banip](https://github.com/openwrt/packages/tree/master/net/banip)). Special thanks to **Dirk Brenken (dibdot)** and all banIP contributors for the original architecture and rule design.
+
 ## Author & License
 
 - **Author / Maintainer**: permails <logo@permails.com>

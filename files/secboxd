@@ -1445,6 +1445,7 @@ function apply_service(mode, force_enable) {
 		let cur = cursor();
 		cur.set('secbox', 'global', 'ban_enabled', '1');
 		cur.commit('secbox');
+		cur.unload();
 		state.cfg = load_config();
 	}
 
@@ -1924,6 +1925,11 @@ conn.publish('luci.secbox', {
 	stop: {
 		args: { ubus_rpc_session: 'string' },
 		call: function () {
+			let cur = cursor();
+			cur.set('secbox', 'global', 'ban_enabled', '0');
+			cur.commit('secbox');
+			cur.unload();
+			state.cfg = load_config();
 			run_cmd('/usr/sbin/nft delete table inet secbox');
 			state.status = 'disabled';
 			state.element_count = '0 (sets: 0)';
