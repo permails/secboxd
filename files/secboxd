@@ -408,8 +408,9 @@ function detect_network(conn, cfg) {
 		if (ifc.interface == 'lan' || ifc.l3_device == 'br-lan') {
 			if (type(ifc['ipv4-address']) == 'array') {
 				for (let a in ifc['ipv4-address']) {
-					if (a.address && !(a.address in lan_addrs))
-						push(lan_addrs, a.address);
+					let addr = (a.address && a.mask != null) ? `${a.address}/${a.mask}` : a.address;
+					if (addr && !(addr in lan_addrs))
+						push(lan_addrs, addr);
 				}
 			}
 		}
