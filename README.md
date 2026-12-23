@@ -1,6 +1,6 @@
 # secboxd
 
-Native `ucode` firewall and threat-intelligence daemon for OpenWrt / ImmortalWrt (`table inet secbox`).
+Native `ucode` firewall and threat-intelligence daemon for OpenWrt (`table inet secbox`).
 
 `secboxd` is the core backend daemon for [luci-app-secbox](https://github.com/permails/luci-app-secbox). Install `luci-app-secbox` alongside `secboxd` for the full LuCI web interface, or use `secboxd` standalone via `ubus` and CLI.
 
