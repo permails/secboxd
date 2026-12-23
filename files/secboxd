@@ -64,11 +64,12 @@ function read_file_safe(path) {
 	return data ?? '';
 }
 
-function write_file_safe(path, data) {
+function write_file_safe(path, data, mode) {
 	let f = fs.open(path, 'w');
 	if (!f) return false;
 	f.write(data ?? '');
 	f.close();
+	if (mode) fs.chmod(path, mode);
 	return true;
 }
 
@@ -102,8 +103,12 @@ function validate_fetchcmd(cmd) {
 
 function validate_fetchparm(parm) {
 	if (!parm) return '';
-	if (match(parm, /[;|&$`()<>\n\r\0]/) != null) {
-		log_err('ignoring unsafe ban_fetchparm containing shell metacharacters');
+	if (match(parm, /[;|&$`()<>\n\r\0'"\\*?\[\]{}]/) != null) {
+		log_err('ignoring unsafe ban_fetchparm containing disallowed characters');
+		return '';
+	}
+	if (match(parm, /(^|\s)(--config|--netrc|--netrc-file|--upload-file|--post-file|--input-file|--output-document|-K|-T)(\s|=|$)/) != null) {
+		log_err('ignoring unsafe ban_fetchparm containing disallowed file/config flags');
 		return '';
 	}
 	return parm;
@@ -268,6 +273,7 @@ function nft_exec(script, retries) {
 function get_cache_dir(cfg) {
 	let dir = (cfg && cfg.ban_basedir ? cfg.ban_basedir : '/tmp') + '/secbox-cache';
 	fs.mkdir(dir, 0700);
+	fs.chmod(dir, 0700);
 	return dir;
 }
 
@@ -935,6 +941,7 @@ uloop.init();
 fs.mkdir('/var/run/secbox', 0755);
 fs.mkdir(CONF_DIR, 0755);
 fs.mkdir(WORK_DIR, 0700);
+fs.chmod(WORK_DIR, 0700);
 
 let sys = get_system_info();
 
@@ -1584,10 +1591,11 @@ function launch_background_feed_fetch(force_refresh) {
 	if (!any_job) return;
 	let sentinel = `${cache_dir}/.fetch_done`;
 	fs.unlink(sentinel);
-	push(lines, `touch ${sh_quote(sentinel)}`);
-
 	let script_path = `${WORK_DIR}/fetch_feeds.sh`;
-	write_file_safe(script_path, join('\n', lines) + '\n');
+	push(lines, `touch ${sh_quote(sentinel)}`);
+	push(lines, `rm -f ${sh_quote(script_path)}`);
+
+	write_file_safe(script_path, join('\n', lines) + '\n', 0600);
 	state.fetch_running = true;
 	log_info('fetching remote feeds/GeoIP/ASN in RAM cache');
 	system(['/bin/sh', '-c', `/bin/sh ${sh_quote(script_path)} >/dev/null 2>&1 &`]);
@@ -1610,9 +1618,9 @@ function send_mail_notification(cfg, mode) {
 		join(', ', state.wan_devices), join(', ', state.active_uplink), state.last_run
 	);
 	let mail_f = `${WORK_DIR}/notify.eml`;
-	write_file_safe(mail_f, body);
+	write_file_safe(mail_f, body, 0600);
 	let acc = cfg.ban_mailprofile ? `-a ${sh_quote(cfg.ban_mailprofile)} ` : '';
-	system(['/bin/sh', '-c', `msmtp ${acc}${sh_quote(cfg.ban_mailreceiver)} < ${sh_quote(mail_f)} >/dev/null 2>&1 &`]);
+	system(['/bin/sh', '-c', `(msmtp ${acc}${sh_quote(cfg.ban_mailreceiver)} < ${sh_quote(mail_f)}; rm -f ${sh_quote(mail_f)}) >/dev/null 2>&1 &`]);
 }
 
 function compute_active_feeds(cfg) {
@@ -1896,7 +1904,7 @@ function lookup_geo_batch(ips) {
 	if (!length(missing)) return;
 	let payload = sprintf('%J', map(missing, ip => ({ query: ip, fields: 'status,query,countryCode,country,city,lat,lon,as' })));
 	let req_f = `${WORK_DIR}/geo_req.json`;
-	write_file_safe(req_f, payload);
+	write_file_safe(req_f, payload, 0600);
 	let cmd = state.cfg.ban_fetchcmd == 'curl'
 		? `curl -fsSL --connect-timeout 2 --max-time 4 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`
 		: `wget -qO- --timeout=4 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`;
@@ -2003,45 +2011,6 @@ function build_detailed_report() {
 		}
 	}
 
-	let map_data = null;
-	if (state.cfg.ban_nftcount == '1' && state.cfg.ban_map == '1') {
-		let query_ips = [];
-		for (let u in state.active_uplink) {
-			let bare = split(u, '/')[0];
-			if (!is_private_or_reserved(bare)) push(query_ips, bare);
-		}
-		for (let sn in keys(set_map)) {
-			if (index(sn, 'allowlist') == 0) continue;
-			for (let pe in set_map[sn]._elem_objs) {
-				if (pe.packets > 0 && length(query_ips) < 30) {
-					let bare = split(pe.val, '/')[0];
-					if (!is_private_or_reserved(bare)) push(query_ips, bare);
-				}
-			}
-		}
-		if (length(query_ips) > 0) {
-			lookup_geo_batch(query_ips);
-			map_data = [{}];
-			for (let u in state.active_uplink) {
-				let bare = split(u, '/')[0];
-				if (state.geo_cache[bare]) push(map_data, { homeIP: state.geo_cache[bare] });
-			}
-			for (let sn in keys(set_map)) {
-				if (index(sn, 'allowlist') == 0) continue;
-				for (let pe in set_map[sn]._elem_objs) {
-					if (pe.packets > 0) {
-						let bare = split(pe.val, '/')[0];
-						if (state.geo_cache[bare]) {
-							let obj = {};
-							obj[sn] = state.geo_cache[bare];
-							push(map_data, obj);
-						}
-					}
-				}
-			}
-		}
-	}
-
 	for (let sn in keys(set_map)) {
 		delete set_map[sn]._elem_objs;
 		if (!set_map[sn].inbound) set_map[sn].inbound = '-';
@@ -2066,8 +2035,7 @@ function build_detailed_report() {
 		sum_tcpinvalid: sum_tcpinv,
 		sum_bcp38: sum_bcp38,
 		timestamp: state.last_run != '-' ? state.last_run : '',
-		sets: set_map,
-		map_data
+		sets: set_map
 	};
 }
 
