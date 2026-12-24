@@ -25,6 +25,7 @@ const COUNTRIES_FILE = CONF_DIR + '/secbox.countries';
 const SMART_STATE_FILE = CONF_DIR + '/secbox.autoban.json';
 const WORK_DIR = '/tmp/secbox-work';
 const LAST_LOG_ID_FILE = WORK_DIR + '/last_log_id';
+const GEO_CACHE_FILE = WORK_DIR + '/geo_cache.json';
 const GRAY_WINDOW = 30 * 86400;
 const GRAY_MAX = 4096;
 const GRAY_MIN_DAYS = 3;
@@ -1181,6 +1182,13 @@ function get_autoban_meta(entry, default_ttl, now) {
 function load_smart_state() {
 	let saved_lid = trim(read_file_safe(LAST_LOG_ID_FILE));
 	if (match(saved_lid, /^[0-9]+$/)) state.last_log_id = int(saved_lid);
+	let raw_geo = read_file_safe(GEO_CACHE_FILE);
+	if (raw_geo) {
+		try {
+			let gc = json(raw_geo);
+			if (type(gc) == 'object') state.geo_cache = gc;
+		} catch (e) {}
+	}
 	let raw = read_file_safe(SMART_STATE_FILE);
 	if (!raw) return;
 	let now = time();
@@ -2176,12 +2184,15 @@ function evaluate_smart_log_line(msg, now, cfg, st, is_allow_fn) {
 
 function lookup_geo_batch(ips) {
 	if (length(keys(state.geo_cache)) > 500) state.geo_cache = {};
+	let now = time();
 	let missing = [];
 	for (let ip in ips) {
 		if (!ip || is_mac(ip) || is_domain(ip)) continue;
 		let bare = split(ip, '/')[0];
 		if (!bare || is_private_or_reserved(bare)) continue;
-		if (!state.geo_cache[bare] && !(bare in missing) && length(missing) < 40)
+		let cached = state.geo_cache[bare];
+		if (cached && (!cached._failed_at || (now - cached._failed_at) < 600)) continue;
+		if (!(bare in missing) && length(missing) < 40)
 			push(missing, bare);
 	}
 	if (!length(missing)) return;
@@ -2189,9 +2200,10 @@ function lookup_geo_batch(ips) {
 	let req_f = `${WORK_DIR}/geo_req.json`;
 	write_file_safe(req_f, payload, 0600);
 	let cmd = state.cfg.ban_fetchcmd == 'curl'
-		? `curl -fsSL --connect-timeout 2 --max-time 4 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`
-		: `wget -qO- --timeout=4 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`;
+		? `curl -fsSL --connect-timeout 2 --max-time 3 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`
+		: `wget -qO- --timeout=3 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`;
 	let res = run_cmd(cmd);
+	let got_ok = {};
 	if (res.code == 0 && res.stdout) {
 		try {
 			let arr = json(res.stdout);
@@ -2199,18 +2211,49 @@ function lookup_geo_batch(ips) {
 				for (let item in arr) {
 					if (item && item.status == 'success' && item.query) {
 						state.geo_cache[item.query] = item;
+						got_ok[item.query] = true;
 					}
 				}
 			}
 		} catch (e) {}
 	}
+	for (let ip in missing) {
+		if (!got_ok[ip]) state.geo_cache[ip] = { _failed_at: now };
+	}
+	write_file_safe(GEO_CACHE_FILE, sprintf('%J', state.geo_cache), 0600);
+}
+
+let geo_async_queue = {};
+let geo_async_timer = null;
+
+function queue_geo_async(ips) {
+	let now = time();
+	let added = 0;
+	for (let ip in ips) {
+		if (!ip || is_mac(ip) || is_domain(ip)) continue;
+		let bare = split(ip, '/')[0];
+		if (!bare || is_private_or_reserved(bare)) continue;
+		let cached = state.geo_cache[bare];
+		if (cached && (!cached._failed_at || (now - cached._failed_at) < 600)) continue;
+		geo_async_queue[bare] = true;
+		added++;
+	}
+	if (added > 0 && !geo_async_timer) {
+		geo_async_timer = uloop.timer(50, function () {
+			geo_async_timer = null;
+			let batch = keys(geo_async_queue);
+			geo_async_queue = {};
+			if (length(batch) > 0) lookup_geo_batch(batch);
+		});
+	}
+	return added > 0;
 }
 
 function get_geo_info(ip) {
 	if (!ip || is_mac(ip) || is_domain(ip)) return null;
 	let bare = split(ip, '/')[0];
 	let g = bare ? state.geo_cache[bare] : null;
-	if (!g) return null;
+	if (!g || g._failed_at) return null;
 	return {
 		code: g.countryCode ?? '',
 		country: g.country ?? '',
@@ -2849,8 +2892,9 @@ conn.publish('luci.secbox', {
 				for (let i = start; i < start + limit && i < auto_total; i++) {
 					push(auto_slice, auto_all[i]);
 				}
+				let geo_pending = false;
 				if (geo_enabled && length(auto_slice) > 0) {
-					lookup_geo_batch(map(auto_slice, it => it.value));
+					geo_pending = queue_geo_async(map(auto_slice, it => it.value));
 					for (let ab in auto_slice) ab.geo = get_geo_info(ab.value);
 				}
 				return {
@@ -2863,6 +2907,7 @@ conn.publish('luci.secbox', {
 					auto_blocked: auto_slice,
 					auto_total,
 					geo_enabled,
+					geo_pending,
 					geo_map: {}
 				};
 			}
@@ -2894,6 +2939,7 @@ conn.publish('luci.secbox', {
 				}
 			}
 			let geo_map = {};
+			let geo_pending = false;
 			if (geo_enabled) {
 				let q_ips = [];
 				for (let it in slice) {
@@ -2906,7 +2952,7 @@ conn.publish('luci.secbox', {
 				for (let ab in auto_list) {
 					push(q_ips, ab.value);
 				}
-				if (length(q_ips) > 0) lookup_geo_batch(q_ips);
+				if (length(q_ips) > 0) geo_pending = queue_geo_async(q_ips);
 				for (let it in slice) {
 					it.geo = get_geo_info(it.value);
 					if (it.resolved) {
@@ -2933,6 +2979,7 @@ conn.publish('luci.secbox', {
 				uplinks: list_name == 'allowlist' ? state.active_uplink : [],
 				auto_blocked: auto_list,
 				geo_enabled,
+				geo_pending,
 				geo_map
 			};
 		}
