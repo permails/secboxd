@@ -57,6 +57,7 @@ define Package/secboxd/install
 	$(INSTALL_CONF) ./files/secbox.countries $(1)/etc/secbox/secbox.countries
 	$(INSTALL_CONF) ./files/secbox.feeds $(1)/etc/secbox/secbox.feeds
 	$(INSTALL_CONF) ./files/secbox.custom.feeds $(1)/etc/secbox/secbox.custom.feeds
+	$(INSTALL_CONF) ./files/firehol1.v4.txt $(1)/etc/secbox/firehol1.v4.txt
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/90-secboxd-enable $(1)/etc/uci-defaults/90-secboxd-enable

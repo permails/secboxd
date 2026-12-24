@@ -22,7 +22,15 @@ const BLOCK_FILE = CONF_DIR + '/secbox.blocklist';
 const FEEDS_FILE = CONF_DIR + '/secbox.feeds';
 const CUSTOM_FEEDS_FILE = CONF_DIR + '/secbox.custom.feeds';
 const COUNTRIES_FILE = CONF_DIR + '/secbox.countries';
+const SMART_STATE_FILE = CONF_DIR + '/secbox.autoban.json';
 const WORK_DIR = '/tmp/secbox-work';
+const LAST_LOG_ID_FILE = WORK_DIR + '/last_log_id';
+const GRAY_WINDOW = 30 * 86400;
+const GRAY_MAX = 4096;
+const GRAY_MIN_DAYS = 3;
+const GRAY_MIN_FAILS = 15;
+const TRUST_GRACE_SECS = 1800;
+const LONG_BAN_SECS = 365 * 86400;
 
 function _write_log(level, prio_str, msg) {
 	if (log_mod)
@@ -214,7 +222,7 @@ function load_config() {
 		ban_loginbound: g.ban_loginbound ?? '0',
 		ban_logoutbound: g.ban_logoutbound ?? '0',
 		ban_loglimit: int(g.ban_loglimit ?? 100),
-		ban_logcount: int(g.ban_logcount ?? 3),
+		ban_logcount: int(g.ban_logcount ?? 8),
 		ban_logwindow: int(g.ban_logwindow ?? 300),
 		ban_logratelimit: int(g.ban_logratelimit ?? 10),
 		ban_logburstlimit: int(g.ban_logburstlimit ?? 5),
@@ -237,7 +245,7 @@ function load_config() {
 		ban_autoallowuplink: g.ban_autoallowuplink ?? 'subnet',
 		ban_autoblocklist: g.ban_autoblocklist ?? '1',
 		ban_autoblocksubnet: g.ban_autoblocksubnet ?? '0',
-		ban_nftexpiry: validate_nft_expiry(g.ban_nftexpiry ?? '7d'),
+		ban_nftexpiry: validate_nft_expiry(g.ban_nftexpiry ?? '48h'),
 		ban_allowlistonly: g.ban_allowlistonly ?? '0',
 		ban_monitorallowed: g.ban_monitorallowed ?? '0',
 		ban_feedin: to_list(g.ban_feedin),
@@ -1141,11 +1149,105 @@ let state = {
 	cfg: load_config(),
 	last_log_id: 0,
 	log_windows: {},
+	gray_watch: {},
+	trusted_until: {},
 	auto_blocked: {},
+	smart_dirty: false,
+	last_smart_save: 0,
 	fetch_running: false,
 	last_error: '',
 	last_warning: ''
 };
+
+function get_autoban_meta(entry, default_ttl, now) {
+	if (type(entry) == 'object') {
+		let banned_at = int(entry.banned_at ?? now);
+		let ttl_secs = int(entry.ttl_secs ?? default_ttl);
+		return {
+			banned_at,
+			ttl_secs,
+			reason: entry.reason ?? '',
+			pending_geo: !!entry.pending_geo
+		};
+	}
+	return {
+		banned_at: int(entry ?? now),
+		ttl_secs: default_ttl,
+		reason: '',
+		pending_geo: false
+	};
+}
+
+function load_smart_state() {
+	let saved_lid = trim(read_file_safe(LAST_LOG_ID_FILE));
+	if (match(saved_lid, /^[0-9]+$/)) state.last_log_id = int(saved_lid);
+	let raw = read_file_safe(SMART_STATE_FILE);
+	if (!raw) return;
+	let now = time();
+	try {
+		let data = json(raw);
+		if (type(data) != 'object') return;
+		if (type(data.gray_watch) == 'object') {
+			for (let ip in keys(data.gray_watch)) {
+				if (!is_ipv4(ip) && !is_ipv6(ip)) continue;
+				let g = data.gray_watch[ip];
+				if (type(g) != 'object') continue;
+				let ls = int(g.last_seen ?? 0);
+				if (ls <= 0 || (now - ls) > GRAY_WINDOW) continue;
+				let min_day = int((now - GRAY_WINDOW) / 86400);
+				let days = filter(g.days ?? [], d => int(d) >= min_day);
+				state.gray_watch[ip] = {
+					fails: int(g.fails ?? 0),
+					days,
+					first_seen: int(g.first_seen ?? ls),
+					last_seen: ls
+				};
+			}
+		}
+		if (type(data.long_bans) == 'object') {
+			for (let ab in keys(data.long_bans)) {
+				if (!is_ipv4(ab) && !is_ipv6(ab)) continue;
+				let b = data.long_bans[ab];
+				if (type(b) != 'object') continue;
+				let banned_at = int(b.banned_at ?? 0);
+				let ttl_secs = int(b.ttl_secs ?? LONG_BAN_SECS);
+				if (banned_at <= 0 || (ttl_secs > 0 && (ttl_secs - (now - banned_at)) <= 0)) continue;
+				state.auto_blocked[ab] = {
+					banned_at,
+					ttl_secs,
+					reason: b.reason ?? 'persisted-long-ban',
+					pending_geo: false
+				};
+			}
+			state.autoadd_block = length(keys(state.auto_blocked));
+		}
+	} catch (e) {}
+}
+
+function save_smart_state(force) {
+	let now = time();
+	if (!force && !state.smart_dirty) return;
+	if (!force && state.last_smart_save > 0 && (now - state.last_smart_save) < 21600) return;
+	let long_bans = {};
+	let default_ttl = parse_expiry_secs(state.cfg.ban_nftexpiry);
+	for (let ab in keys(state.auto_blocked)) {
+		let m = get_autoban_meta(state.auto_blocked[ab], default_ttl, now);
+		if (m.ttl_secs > 172800 && (m.ttl_secs - (now - m.banned_at)) > 0) {
+			long_bans[ab] = { banned_at: m.banned_at, ttl_secs: m.ttl_secs, reason: m.reason };
+		}
+	}
+	let payload = sprintf('%J', {
+		gray_watch: state.gray_watch,
+		long_bans
+	});
+	let tmp_f = SMART_STATE_FILE + '.tmp';
+	if (write_file_safe(tmp_f, payload, 0600) && fs.rename(tmp_f, SMART_STATE_FILE)) {
+		state.smart_dirty = false;
+		state.last_smart_save = now;
+	} else {
+		fs.unlink(tmp_f);
+	}
+}
 
 function update_stats() {
 	let td = get_nft_table_data();
@@ -1258,7 +1360,15 @@ function load_cached_feed_sets(cache_dir) {
 	for (let ft in state.feed_targets) {
 		let skip_dedup = (ft.set_base in state.cfg.ban_feedcomplete) || (ft.id in state.cfg.ban_feedcomplete);
 		if (state.cfg.ban_autodetect == '1' || state.cfg.ban_protov4 == '1') {
-			let r4 = read_file_safe(`${cache_dir}/${ft.set_base}.v4.txt`);
+			let txt4 = `${cache_dir}/${ft.set_base}.v4.txt`;
+			if (!fs.stat(txt4)) {
+				let seed4 = `${CONF_DIR}/${ft.set_base}.v4.txt`;
+				if (fs.stat(seed4)) {
+					let seed_data = read_file_safe(seed4);
+					if (seed_data) write_file_safe(txt4, seed_data, 0600);
+				}
+			}
+			let r4 = read_file_safe(txt4);
 			if (r4) {
 				let lines = filter(map(split(r4, '\n'), x => trim(x)), x => x != '' && is_ipv4(x));
 				if (length(lines) > 0) {
@@ -1340,8 +1450,8 @@ function collect_protected_ips(feed, list_c, remote_allow) {
 		let now = time();
 		let ttl_secs = parse_expiry_secs(state.cfg.ban_nftexpiry);
 		for (let ab in keys(state.auto_blocked)) {
-			let banned_at = int(state.auto_blocked[ab] ?? now);
-			if (ttl_secs > 0 && (ttl_secs - (now - banned_at)) <= 0) continue;
+			let m = get_autoban_meta(state.auto_blocked[ab], ttl_secs, now);
+			if (m.ttl_secs > 0 && (m.ttl_secs - (now - m.banned_at)) <= 0) continue;
 			let nab = norm_host_ip(ab);
 			if (index(nab, ':') >= 0) pv6[nab] = true;
 			else pv4[nab] = true;
@@ -1383,6 +1493,10 @@ function clear_autoblocked_if_allowlisted(ips) {
 			let nip_in_log = norm_host_ip(ab);
 			if (nip_in_log && (nip_in_log in state.log_windows))
 				delete state.log_windows[nip_in_log];
+			if (nip_in_log && (nip_in_log in state.gray_watch)) {
+				delete state.gray_watch[nip_in_log];
+				state.smart_dirty = true;
+			}
 			if (index(ab, ':') >= 0) push(rm_v6, ab);
 			else push(rm_v4, ab);
 		}
@@ -1390,6 +1504,10 @@ function clear_autoblocked_if_allowlisted(ips) {
 	for (let allow_entry in ips) {
 		let nip = norm_host_ip(allow_entry);
 		if (nip && (nip in state.log_windows)) delete state.log_windows[nip];
+		if (nip && (nip in state.gray_watch)) {
+			delete state.gray_watch[nip];
+			state.smart_dirty = true;
+		}
 	}
 	if (!length(rm_v4) && !length(rm_v6)) return;
 	state.autoadd_block = length(keys(state.auto_blocked));
@@ -1579,15 +1697,27 @@ function reload_local_sets() {
 	load_set_elements('blocklist.v6', block_c.v6, null, false);
 	load_set_elements('blocklist.4MAC', block_c.mac, null, false);
 
-	/* Re-apply in-memory auto-blocked IPs preserving remaining kernel TTL */
+	/* Re-apply in-memory auto-blocked IPs preserving remaining kernel TTL (skip allowlisted) */
 	let now = time();
 	let ttl_secs = parse_expiry_secs(state.cfg.ban_nftexpiry);
 	let ab_cmd = '';
+	let allow_all = [];
+	for (let x in allow_c.v4) push(allow_all, x);
+	for (let x in allow_c.v6) push(allow_all, x);
 	for (let ab in keys(state.auto_blocked)) {
-		let banned_at = int(state.auto_blocked[ab] ?? now);
+		let is_al = false;
+		for (let ae in allow_all) {
+			if (ip_in_cidr(ab, ae)) { is_al = true; break; }
+		}
+		if (is_al) {
+			delete state.auto_blocked[ab];
+			state.smart_dirty = true;
+			continue;
+		}
+		let m = get_autoban_meta(state.auto_blocked[ab], ttl_secs, now);
 		let rem_str = '';
-		if (ttl_secs > 0) {
-			let rem = ttl_secs - (now - banned_at);
+		if (m.ttl_secs > 0) {
+			let rem = m.ttl_secs - (now - m.banned_at);
 			if (rem <= 0) {
 				delete state.auto_blocked[ab];
 				continue;
@@ -1907,6 +2037,214 @@ function read_log_source(max_lines) {
 	return (res && type(res.log) == 'array') ? res.log : [];
 }
 
+function extract_log_ip(msg) {
+	let m4 = match(msg, /([0-9]{1,3}\.){3}[0-9]{1,3}/);
+	if (m4 && is_ipv4(m4[0])) {
+		return { ip: m4[0], is_v6: false };
+	}
+	let m6 = match(msg, /([0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}/);
+	if (m6 && is_ipv6(m6[0])) {
+		return { ip: lc(m6[0]), is_v6: true };
+	}
+	return null;
+}
+
+function is_success_login_msg(msg) {
+	if (!msg || match(msg, /Failed |Invalid user|nonexistent user|Bad password/i) != null)
+		return false;
+	return match(msg, /:\s*Accepted (publickey|password|keyboard-interactive) for \S+ from |luci:\s*accepted login on |dropbear\[\d+\]:\s*(Password|Pubkey) auth succeeded for /) != null;
+}
+
+function is_high_risk_log_msg(msg) {
+	return match(msg ?? '', /Invalid user|nonexistent user|not allowed|ROOT LOGIN|not in sudoers/i) != null;
+}
+
+function evict_gray_watch(gray_watch, now) {
+	let ks = keys(gray_watch);
+	if (length(ks) <= GRAY_MAX) return;
+	for (let k in ks) {
+		let g = gray_watch[k];
+		if ((now - (g.last_seen ?? 0)) > GRAY_WINDOW || ((g.fails ?? 0) <= 1 && (now - (g.last_seen ?? 0)) > 7 * 86400)) {
+			delete gray_watch[k];
+			if (length(keys(gray_watch)) <= GRAY_MAX) return;
+		}
+	}
+	ks = keys(gray_watch);
+	if (length(ks) > GRAY_MAX) {
+		sort(ks, (a, b) => (gray_watch[a].last_seen ?? 0) - (gray_watch[b].last_seen ?? 0));
+		let drop_n = length(ks) - GRAY_MAX;
+		for (let i = 0; i < drop_n; i++) delete gray_watch[ks[i]];
+	}
+}
+
+function evaluate_smart_log_line(msg, now, cfg, st, is_allow_fn) {
+	if (is_success_login_msg(msg)) {
+		let ex = extract_log_ip(msg);
+		if (ex && !is_private_or_reserved(ex.ip)) {
+			delete st.log_windows[ex.ip];
+			if (ex.ip in st.gray_watch) {
+				delete st.gray_watch[ex.ip];
+				st.smart_dirty = true;
+			}
+			st.trusted_until[ex.ip] = now + TRUST_GRACE_SECS;
+			return { action: 'trust_clear', ip: ex.ip };
+		}
+		return null;
+	}
+
+	let matched_idx = -1;
+	let terms_re = cfg.ban_logterm_re ?? [];
+	for (let i = 0; i < length(terms_re); i++) {
+		let item = terms_re[i];
+		if (item.re ? (match(msg, item.re) != null) : (index(msg, item.raw) >= 0)) {
+			matched_idx = i;
+			break;
+		}
+	}
+	if (matched_idx < 0) return null;
+
+	let ex = extract_log_ip(msg);
+	if (!ex || is_private_or_reserved(ex.ip) || is_allow_fn(ex.ip)) return null;
+	let ip = ex.ip;
+	let is_v6 = ex.is_v6;
+
+	if (st.auto_blocked) {
+		for (let ab in keys(st.auto_blocked)) {
+			if (ab == ip || ip_in_cidr(ip, ab)) return { action: 'already_banned', ip };
+		}
+	}
+	if ((st.trusted_until[ip] ?? 0) > now) return { action: 'trusted_skip', ip };
+
+	let win = cfg.ban_logwindow > 0 ? cfg.ban_logwindow : 300;
+	let w = st.log_windows[ip];
+	if (type(w) != 'object') w = { events: [], terms: {} };
+	w.events = filter(w.events ?? [], ev => (now - ev.ts) <= win);
+
+	let active_terms = {};
+	for (let ev in w.events) active_terms[ev.term] = true;
+
+	let burst_cnt = 0;
+	for (let ev in w.events) {
+		if ((now - ev.ts) <= 2) burst_cnt++;
+	}
+	if (burst_cnt < 2) {
+		let weight = is_high_risk_log_msg(msg) ? 2 : 1;
+		push(w.events, { ts: now, weight, term: matched_idx });
+		active_terms[matched_idx] = true;
+	}
+	w.terms = active_terms;
+	st.log_windows[ip] = w;
+
+	let fast_score = 0;
+	for (let ev in w.events) fast_score += ev.weight;
+	let cross_bonus = length(keys(active_terms)) >= 2 ? 2 : 0;
+	fast_score += cross_bonus;
+
+	if (fast_score >= cfg.ban_logcount) {
+		let reason = sprintf('fast-window(score=%d%s)', fast_score, cross_bonus > 0 ? ',cross-term' : '');
+		delete st.gray_watch[ip];
+		st.smart_dirty = true;
+		return { action: 'ban', ip, is_v6, reason };
+	}
+
+	/* 30-day graylist observation pool for low-and-slow probes (0 successful logins) */
+	let gw = st.gray_watch[ip];
+	if (type(gw) != 'object' || (now - (gw.last_seen ?? 0)) > GRAY_WINDOW) {
+		gw = { fails: 0, days: [], first_seen: now, last_seen: 0 };
+	}
+	let min_day = int((now - GRAY_WINDOW) / 86400);
+	let days = filter(gw.days ?? [], d => int(d) >= min_day);
+	let day_key = int(now / 86400);
+	if (!(day_key in days)) push(days, day_key);
+	gw.days = days;
+	if (gw.fails == 0 || (now - (gw.last_seen ?? 0)) > 2) {
+		gw.fails = (gw.fails ?? 0) + 1;
+	}
+	gw.last_seen = now;
+	st.gray_watch[ip] = gw;
+	st.smart_dirty = true;
+	evict_gray_watch(st.gray_watch, now);
+
+	if (length(gw.days) >= GRAY_MIN_DAYS || gw.fails >= GRAY_MIN_FAILS) {
+		let reason = sprintf('graylist-escalated(%dd/%df)', length(gw.days), gw.fails);
+		delete st.gray_watch[ip];
+		return { action: 'ban', ip, is_v6, reason };
+	}
+
+	return { action: 'watch', ip, fast_score, gray_days: length(gw.days), gray_fails: gw.fails };
+}
+
+function lookup_geo_batch(ips) {
+	if (length(keys(state.geo_cache)) > 500) state.geo_cache = {};
+	let missing = [];
+	for (let ip in ips) {
+		if (!ip || is_mac(ip) || is_domain(ip)) continue;
+		let bare = split(ip, '/')[0];
+		if (!bare || is_private_or_reserved(bare)) continue;
+		if (!state.geo_cache[bare] && !(bare in missing) && length(missing) < 40)
+			push(missing, bare);
+	}
+	if (!length(missing)) return;
+	let payload = sprintf('%J', map(missing, ip => ({ query: ip, fields: 'status,query,countryCode,country,city,lat,lon,as,hosting,proxy' })));
+	let req_f = `${WORK_DIR}/geo_req.json`;
+	write_file_safe(req_f, payload, 0600);
+	let cmd = state.cfg.ban_fetchcmd == 'curl'
+		? `curl -fsSL --connect-timeout 2 --max-time 4 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`
+		: `wget -qO- --timeout=4 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`;
+	let res = run_cmd(cmd);
+	if (res.code == 0 && res.stdout) {
+		try {
+			let arr = json(res.stdout);
+			if (type(arr) == 'array') {
+				for (let item in arr) {
+					if (item && item.status == 'success' && item.query) {
+						state.geo_cache[item.query] = item;
+					}
+				}
+			}
+		} catch (e) {}
+	}
+}
+
+function get_geo_info(ip) {
+	if (!ip || is_mac(ip) || is_domain(ip)) return null;
+	let bare = split(ip, '/')[0];
+	let g = bare ? state.geo_cache[bare] : null;
+	if (!g) return null;
+	return {
+		code: g.countryCode ?? '',
+		country: g.country ?? '',
+		city: g.city ?? ''
+	};
+}
+
+function upgrade_non_residential_bans(pending_targets, now) {
+	if (!length(pending_targets)) return;
+	lookup_geo_batch(pending_targets);
+	let upgraded = 0;
+	let nft_cmd = '';
+	for (let ban_target in pending_targets) {
+		let entry = state.auto_blocked[ban_target];
+		if (type(entry) != 'object') continue;
+		let bare = split(ban_target, '/')[0];
+		let g = bare ? state.geo_cache[bare] : null;
+		if (!g) continue;
+		entry.pending_geo = false;
+		if ((g.hosting || g.proxy) && (state.trusted_until[bare] ?? 0) <= now) {
+			entry.ttl_secs = LONG_BAN_SECS;
+			entry.reason = (entry.reason ? entry.reason + '+' : '') + (g.hosting ? 'hosting/365d' : 'proxy/365d');
+			let set_name = index(ban_target, ':') >= 0 ? 'blocklist.v6' : 'blocklist.v4';
+			nft_cmd += `delete element inet secbox ${set_name} { ${ban_target} }\n`;
+			nft_cmd += `add element inet secbox ${set_name} { ${ban_target} timeout 365d }\n`;
+			upgraded++;
+			log_info(sprintf('upgraded %s to 365d ban (non-residential: hosting=%s, proxy=%s, as=%s)',
+				ban_target, g.hosting ? 'true' : 'false', g.proxy ? 'true' : 'false', g.as ?? '-'));
+		}
+	}
+	if (nft_cmd) nft_exec(nft_cmd, state.cfg.ban_nftretry);
+	if (upgraded > 0) save_smart_state(true);
+}
+
 function log_monitor_tick() {
 	if (state.status != 'active' || state.cfg.ban_autoblocklist != '1' ||
 		length(state.cfg.ban_logterm) == 0 || state.cfg.ban_loglimit <= 0)
@@ -1916,7 +2254,7 @@ function log_monitor_tick() {
 	if (!length(entries)) return;
 
 	let now = time();
-	let win = state.cfg.ban_logwindow > 0 ? state.cfg.ban_logwindow : 300;
+	let default_ttl = parse_expiry_secs(state.cfg.ban_nftexpiry);
 	let expiry = state.cfg.ban_nftexpiry ? ` timeout ${state.cfg.ban_nftexpiry}` : '';
 	let allow_items = parse_rule_file(ALLOW_FILE);
 	let allow_list = [];
@@ -1951,54 +2289,73 @@ function log_monitor_tick() {
 		return false;
 	}
 
+	let prev_log_id = state.last_log_id;
+	let pending_geo_targets = [];
 	for (let entry in entries) {
 		let id = entry.id ?? entry.time;
 		if (id <= state.last_log_id) continue;
 		state.last_log_id = id;
 
-		let msg = entry.msg ?? '';
-		let matched = false;
-		for (let item in (state.cfg.ban_logterm_re ?? [])) {
-			if (item.re ? (match(msg, item.re) != null) : (index(msg, item.raw) >= 0)) {
-				matched = true;
-				break;
+		let res = evaluate_smart_log_line(entry.msg ?? '', now, state.cfg, state, is_ip_allowlisted);
+		if (!res) continue;
+		if (res.action == 'trust_clear') {
+			let removed_any = false;
+			for (let ab in keys(state.auto_blocked)) {
+				if (ab == res.ip || ip_in_cidr(res.ip, ab)) {
+					delete state.auto_blocked[ab];
+					let sn = index(ab, ':') >= 0 ? 'blocklist.v6' : 'blocklist.v4';
+					nft_exec(`delete element inet secbox ${sn} { ${ab} }\n`, state.cfg.ban_nftretry);
+					removed_any = true;
+					log_info(sprintf('unblocked %s from RAM nftables (successful login from %s)', ab, res.ip));
+				}
 			}
-		}
-		if (!matched) continue;
-
-		let ip = null;
-		let is_v6 = false;
-		let m4 = match(msg, /([0-9]{1,3}\.){3}[0-9]{1,3}/);
-		if (m4 && is_ipv4(m4[0])) {
-			ip = m4[0];
-		} else {
-			let m6 = match(msg, /([0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}/);
-			if (m6 && is_ipv6(m6[0])) {
-				ip = lc(m6[0]);
-				is_v6 = true;
-			}
-		}
-		if (!ip || is_private_or_reserved(ip) || is_ip_allowlisted(ip)) continue;
-
-		let hits = state.log_windows[ip] ?? [];
-		hits = filter(hits, t => (now - t) <= win);
-		push(hits, now);
-		state.log_windows[ip] = hits;
-
-		if (length(hits) >= state.cfg.ban_logcount) {
-			let ban_target = ip;
-			if (state.cfg.ban_autoblocksubnet == '1')
-				ban_target = is_v6 ? to_subnet_64(ip) : to_subnet_24(ip);
-			if (is_ip_allowlisted(ban_target)) continue;
-			if (!(ban_target in state.auto_blocked)) {
-				state.auto_blocked[ban_target] = now;
-				let set_name = is_v6 ? 'blocklist.v6' : 'blocklist.v4';
-				nft_exec(`add element inet secbox ${set_name} { ${ban_target}${expiry} }\n`, state.cfg.ban_nftretry);
+			if (removed_any) {
 				state.autoadd_block = length(keys(state.auto_blocked));
-				log_info(sprintf('auto-blocked %s in RAM nftables (%d hits in %ds)', ban_target, length(hits), win));
+				save_smart_state(true);
 			}
+			continue;
+		}
+		if (res.action != 'ban') continue;
+
+		let ban_target = res.ip;
+		if (state.cfg.ban_autoblocksubnet == '1')
+			ban_target = res.is_v6 ? to_subnet_64(res.ip) : to_subnet_24(res.ip);
+		if (is_ip_allowlisted(ban_target)) continue;
+		if (!(ban_target in state.auto_blocked)) {
+			state.auto_blocked[ban_target] = {
+				banned_at: now,
+				ttl_secs: default_ttl,
+				reason: res.reason,
+				pending_geo: true
+			};
+			let set_name = res.is_v6 ? 'blocklist.v6' : 'blocklist.v4';
+			nft_exec(`add element inet secbox ${set_name} { ${ban_target}${expiry} }\n`, state.cfg.ban_nftretry);
+			state.autoadd_block = length(keys(state.auto_blocked));
+			push(pending_geo_targets, ban_target);
+			log_info(sprintf('auto-blocked %s in RAM nftables (%s)', ban_target, res.reason));
 		}
 	}
+
+	if (state.last_log_id != prev_log_id) {
+		write_file_safe(LAST_LOG_ID_FILE, sprintf('%d', state.last_log_id), 0600);
+	}
+	if (length(keys(state.trusted_until)) > 512) {
+		for (let tk in keys(state.trusted_until)) {
+			if ((state.trusted_until[tk] ?? 0) <= now) delete state.trusted_until[tk];
+		}
+	}
+	if (length(keys(state.log_windows)) > 512) {
+		let win = state.cfg.ban_logwindow > 0 ? state.cfg.ban_logwindow : 300;
+		for (let lk in keys(state.log_windows)) {
+			let lw = state.log_windows[lk];
+			let evs = filter(lw?.events ?? [], ev => (now - ev.ts) <= win);
+			if (!length(evs)) delete state.log_windows[lk];
+		}
+	}
+	if (length(pending_geo_targets) > 0) {
+		upgrade_non_residential_bans(pending_geo_targets, now);
+	}
+	save_smart_state(false);
 }
 
 let log_timer = null;
@@ -2053,50 +2410,6 @@ let net_listener = conn.listener('network.interface', function (ev, msg) {
 		}
 	});
 });
-
-function lookup_geo_batch(ips) {
-	if (length(keys(state.geo_cache)) > 500) state.geo_cache = {};
-	let missing = [];
-	for (let ip in ips) {
-		if (!ip || is_mac(ip) || is_domain(ip)) continue;
-		let bare = split(ip, '/')[0];
-		if (!bare || is_private_or_reserved(bare)) continue;
-		if (!state.geo_cache[bare] && !(bare in missing) && length(missing) < 40)
-			push(missing, bare);
-	}
-	if (!length(missing)) return;
-	let payload = sprintf('%J', map(missing, ip => ({ query: ip, fields: 'status,query,countryCode,country,city,lat,lon,as' })));
-	let req_f = `${WORK_DIR}/geo_req.json`;
-	write_file_safe(req_f, payload, 0600);
-	let cmd = state.cfg.ban_fetchcmd == 'curl'
-		? `curl -fsSL --connect-timeout 2 --max-time 4 -H 'Content-Type: application/json' -d @${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`
-		: `wget -qO- --timeout=4 --header='Content-Type: application/json' --post-file=${sh_quote(req_f)} 'http://ip-api.com/batch?lang=zh-CN'`;
-	let res = run_cmd(cmd);
-	if (res.code == 0 && res.stdout) {
-		try {
-			let arr = json(res.stdout);
-			if (type(arr) == 'array') {
-				for (let item in arr) {
-					if (item && item.status == 'success' && item.query) {
-						state.geo_cache[item.query] = item;
-					}
-				}
-			}
-		} catch (e) {}
-	}
-}
-
-function get_geo_info(ip) {
-	if (!ip || is_mac(ip) || is_domain(ip)) return null;
-	let bare = split(ip, '/')[0];
-	let g = bare ? state.geo_cache[bare] : null;
-	if (!g) return null;
-	return {
-		code: g.countryCode ?? '',
-		country: g.country ?? '',
-		city: g.city ?? ''
-	};
-}
 
 function build_detailed_report() {
 	let td = get_nft_table_data();
@@ -2444,6 +2757,7 @@ conn.publish('luci.secbox', {
 	stop: {
 		args: { disable: false, ubus_rpc_session: 'string' },
 		call: function (req) {
+			save_smart_state(true);
 			if (req && req.args && req.args.disable) {
 				let cur = cursor();
 				cur.set('secbox', 'global', 'ban_enabled', '0');
@@ -2510,17 +2824,56 @@ conn.publish('luci.secbox', {
 		args: { list: 'string', kind: 'string', page: 1, limit: 50, search: 'string', ubus_rpc_session: 'string' },
 		call: function (req) {
 			let list_name = req.args.list == 'allowlist' ? 'allowlist' : 'blocklist';
+			let kind = req.args.kind ?? 'all';
+			let q = lc(trim(req.args.search ?? ''));
+			let page = req.args.page > 0 ? int(req.args.page) : 1;
+			let limit = req.args.limit > 0 ? int(req.args.limit) : 50;
+			if (limit > 500) limit = 500;
+			let geo_enabled = (list_name == 'blocklist' && state.cfg.ban_map == '1');
+
+			if (list_name == 'blocklist' && kind == 'auto') {
+				let now = time();
+				let ttl_secs = parse_expiry_secs(state.cfg.ban_nftexpiry);
+				let auto_all = [];
+				for (let ab in keys(state.auto_blocked)) {
+					let m = get_autoban_meta(state.auto_blocked[ab], ttl_secs, now);
+					let rem = m.ttl_secs > 0 ? (m.ttl_secs - (now - m.banned_at)) : -1;
+					if (m.ttl_secs > 0 && rem <= 0) continue;
+					if (q && index(lc(ab + ' ' + (m.reason ?? '')), q) < 0) continue;
+					push(auto_all, { value: ab, banned_at: m.banned_at, remaining_secs: rem, reason: m.reason });
+				}
+				sort(auto_all, (a, b) => (b.banned_at - a.banned_at));
+				let auto_total = length(auto_all);
+				let start = (page - 1) * limit;
+				let auto_slice = [];
+				for (let i = start; i < start + limit && i < auto_total; i++) {
+					push(auto_slice, auto_all[i]);
+				}
+				if (geo_enabled && length(auto_slice) > 0) {
+					lookup_geo_batch(map(auto_slice, it => it.value));
+					for (let ab in auto_slice) ab.geo = get_geo_info(ab.value);
+				}
+				return {
+					list: list_name,
+					total: auto_total,
+					page,
+					limit,
+					items: [],
+					uplinks: [],
+					auto_blocked: auto_slice,
+					auto_total,
+					geo_enabled,
+					geo_map: {}
+				};
+			}
+
 			let fpath = list_name == 'allowlist' ? ALLOW_FILE : BLOCK_FILE;
 			let all = parse_rule_file(fpath);
-			let kind = req.args.kind ?? 'all';
 			if (kind == 'domain')
 				all = filter(all, it => is_domain(it.value));
 			else if (kind == 'static')
 				all = filter(all, it => !is_domain(it.value));
-			let q = lc(trim(req.args.search ?? ''));
 			let filtered = q ? filter(all, it => index(lc(it.value + ' ' + it.comment), q) >= 0) : all;
-			let page = req.args.page > 0 ? int(req.args.page) : 1;
-			let limit = req.args.limit > 0 ? int(req.args.limit) : 50;
 			let total = length(filtered);
 			let start = (page - 1) * limit;
 			let slice = [];
@@ -2530,17 +2883,16 @@ conn.publish('luci.secbox', {
 				push(slice, { value: item.value, comment: item.comment, resolved });
 			}
 			let auto_list = [];
-			if (list_name == 'blocklist' && kind != 'domain') {
+			if (list_name == 'blocklist' && kind == 'all') {
 				let now = time();
 				let ttl_secs = parse_expiry_secs(state.cfg.ban_nftexpiry);
 				for (let ab in keys(state.auto_blocked)) {
-					let ts = int(state.auto_blocked[ab] ?? now);
-					let rem = ttl_secs > 0 ? (ttl_secs - (now - ts)) : -1;
-					if (ttl_secs > 0 && rem <= 0) continue;
-					push(auto_list, { value: ab, banned_at: ts, remaining_secs: rem });
+					let m = get_autoban_meta(state.auto_blocked[ab], ttl_secs, now);
+					let rem = m.ttl_secs > 0 ? (m.ttl_secs - (now - m.banned_at)) : -1;
+					if (m.ttl_secs > 0 && rem <= 0) continue;
+					push(auto_list, { value: ab, banned_at: m.banned_at, remaining_secs: rem, reason: m.reason });
 				}
 			}
-			let geo_enabled = (list_name == 'blocklist' && state.cfg.ban_map == '1');
 			let geo_map = {};
 			if (geo_enabled) {
 				let q_ips = [];
@@ -2620,6 +2972,9 @@ conn.publish('luci.secbox', {
 				state.autoadd_block = length(keys(state.auto_blocked));
 				unbanned = 1;
 			}
+			if (val in state.gray_watch) delete state.gray_watch[val];
+			if (val in state.log_windows) delete state.log_windows[val];
+			if (unbanned) save_smart_state(true);
 			apply_single_rule_del(list_name, val, next);
 			return { ok: true, removed: (length(items) - length(next)) + unbanned };
 		}
@@ -2682,6 +3037,7 @@ conn.publish('luci.secbox', {
 	}
 });
 
+load_smart_state();
 apply_service('boot');
 reschedule_timers();
 uloop.run();
