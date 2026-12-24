@@ -313,6 +313,74 @@ function is_private_or_reserved(ip) {
 	return l == '::' || l == '::1' || substr(l, 0, 4) == 'fe80' || substr(l, 0, 2) == 'fc' || substr(l, 0, 2) == 'fd' || substr(l, 0, 2) == 'ff';
 }
 
+function ipv4_to_int(ip) {
+	let m = match(trim(ip ?? ''), /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	if (!m) return null;
+	let a = int(m[1]), b = int(m[2]), c = int(m[3]), d = int(m[4]);
+	if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+	return (a * 16777216) + (b * 65536) + (c * 256) + d;
+}
+
+function ipv6_to_words(ip) {
+	let s = lc(trim(ip ?? ''));
+	if (!s || index(s, ':') < 0) return null;
+	let halves = split(s, '::');
+	if (length(halves) > 2) return null;
+	let left = halves[0] ? split(halves[0], ':') : [];
+	let right = (length(halves) == 2 && halves[1]) ? split(halves[1], ':') : [];
+	let missing = 8 - (length(left) + length(right));
+	if (length(halves) == 1 && missing != 0) return null;
+	if (length(halves) == 2 && missing < 1) return null;
+	let words = [];
+	for (let h in left) {
+		if (!match(h, /^[0-9a-f]{1,4}$/)) return null;
+		push(words, hex(h));
+	}
+	for (let i = 0; i < missing; i++) push(words, 0);
+	for (let h in right) {
+		if (!match(h, /^[0-9a-f]{1,4}$/)) return null;
+		push(words, hex(h));
+	}
+	return length(words) == 8 ? words : null;
+}
+
+function ip_in_cidr(ip_or_cidr, net_or_cidr) {
+	let p_ip = split(trim(ip_or_cidr ?? ''), '/');
+	let p_net = split(trim(net_or_cidr ?? ''), '/');
+	let a = p_ip[0], b = p_net[0];
+	if (!a || !b) return false;
+	let a_v6 = index(a, ':') >= 0;
+	let b_v6 = index(b, ':') >= 0;
+	if (a_v6 != b_v6) return false;
+
+	if (!a_v6) {
+		let ai = ipv4_to_int(a), bi = ipv4_to_int(b);
+		if (ai == null || bi == null) return false;
+		let plen_a = length(p_ip) > 1 ? int(p_ip[1]) : 32;
+		let plen_b = length(p_net) > 1 ? int(p_net[1]) : 32;
+		if (plen_a < plen_b) return false;
+		if (plen_b == 0) return true;
+		let shift = 32 - plen_b;
+		return int(ai / (1 << shift)) == int(bi / (1 << shift));
+	}
+
+	let aw = ipv6_to_words(a), bw = ipv6_to_words(b);
+	if (!aw || !bw) return false;
+	let plen_a = length(p_ip) > 1 ? int(p_ip[1]) : 128;
+	let plen_b = length(p_net) > 1 ? int(p_net[1]) : 128;
+	if (plen_a < plen_b) return false;
+	let full = int(plen_b / 16);
+	for (let i = 0; i < full; i++) {
+		if (aw[i] != bw[i]) return false;
+	}
+	let rem = plen_b % 16;
+	if (rem > 0) {
+		let mask = (0xffff << (16 - rem)) & 0xffff;
+		if ((aw[full] & mask) != (bw[full] & mask)) return false;
+	}
+	return true;
+}
+
 function to_subnet_24(ip) {
 	let m = match(ip, /^([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$/);
 	return m ? `${m[1]}.0/24` : ip;
@@ -942,6 +1010,7 @@ fs.mkdir('/var/run/secbox', 0755);
 fs.mkdir(CONF_DIR, 0755);
 fs.mkdir(WORK_DIR, 0700);
 fs.chmod(WORK_DIR, 0700);
+fs.chmod('/etc/config/secbox', 0600);
 
 let sys = get_system_info();
 
@@ -1297,6 +1366,64 @@ function safe_nft_delete_elements(set_name, candidates, existing_map) {
 	return deleted;
 }
 
+function clear_autoblocked_if_allowlisted(ips) {
+	if (!length(ips)) return;
+	let rm_v4 = [];
+	let rm_v6 = [];
+	for (let ab in keys(state.auto_blocked)) {
+		let hit = false;
+		for (let allow_entry in ips) {
+			if (ip_in_cidr(ab, allow_entry)) {
+				hit = true;
+				break;
+			}
+		}
+		if (hit) {
+			delete state.auto_blocked[ab];
+			let nip_in_log = norm_host_ip(ab);
+			if (nip_in_log && (nip_in_log in state.log_windows))
+				delete state.log_windows[nip_in_log];
+			if (index(ab, ':') >= 0) push(rm_v6, ab);
+			else push(rm_v4, ab);
+		}
+	}
+	for (let allow_entry in ips) {
+		let nip = norm_host_ip(allow_entry);
+		if (nip && (nip in state.log_windows)) delete state.log_windows[nip];
+	}
+	if (!length(rm_v4) && !length(rm_v6)) return;
+	state.autoadd_block = length(keys(state.auto_blocked));
+	if (state.status == 'active' || state.status == 'processing') {
+		let bc = classify_rules(parse_rule_file(BLOCK_FILE));
+		let keep_v4 = {};
+		let keep_v6 = {};
+		for (let x in bc.v4) keep_v4[norm_host_ip(x)] = true;
+		for (let x in bc.v6) keep_v6[norm_host_ip(x)] = true;
+		for (let dom in keys(state.ddns_cache.blocklist ?? {})) {
+			for (let x in (state.ddns_cache.blocklist[dom].v4 ?? [])) keep_v4[norm_host_ip(x)] = true;
+			for (let x in (state.ddns_cache.blocklist[dom].v6 ?? [])) keep_v6[norm_host_ip(x)] = true;
+		}
+		let del4 = filter(rm_v4, x => !(x in keep_v4));
+		let del6 = filter(rm_v6, x => !(x in keep_v6));
+		if (length(del4) || length(del6)) {
+			let ex4 = {};
+			let ex6 = {};
+			for (let s in get_nft_sets()) {
+				if (s.name != 'blocklist.v4' && s.name != 'blocklist.v6') continue;
+				if (type(s.elem) != 'array') continue;
+				let target = (s.name == 'blocklist.v4') ? ex4 : ex6;
+				for (let el in s.elem) {
+					let pe = parse_nft_element(el);
+					if (pe.val) target[lc(pe.val)] = true;
+				}
+			}
+			if (length(del4)) safe_nft_delete_elements('blocklist.v4', del4, ex4);
+			if (length(del6)) safe_nft_delete_elements('blocklist.v6', del6, ex6);
+		}
+	}
+	log_info(sprintf('cleared %d allowlisted IP(s) from auto-blocked RAM list', length(rm_v4) + length(rm_v6)));
+}
+
 function refresh_ddns_list(feed, domains, protected_v4, protected_v6) {
 	let cache = state.ddns_cache[feed] ?? {};
 	let next_cache = {};
@@ -1401,6 +1528,12 @@ function refresh_ddns_list(feed, domains, protected_v4, protected_v6) {
 	if (length(add_v4) || deleted_v4 || length(add_v6) || deleted_v6) {
 		log_info(sprintf('DDNS refresh [%s]: +%d/-%d v4, +%d/-%d v6',
 			feed, length(add_v4), deleted_v4, length(add_v6), deleted_v6));
+	}
+	if (feed == 'allowlist' && (length(add_v4) || length(add_v6))) {
+		let all_allow_ips = [];
+		for (let x in add_v4) push(all_allow_ips, x);
+		for (let x in add_v6) push(all_allow_ips, x);
+		clear_autoblocked_if_allowlisted(all_allow_ips);
 	}
 	return { add_v4: length(add_v4), del_v4: deleted_v4, add_v6: length(add_v6), del_v6: deleted_v6 };
 }
@@ -1786,8 +1919,37 @@ function log_monitor_tick() {
 	let win = state.cfg.ban_logwindow > 0 ? state.cfg.ban_logwindow : 300;
 	let expiry = state.cfg.ban_nftexpiry ? ` timeout ${state.cfg.ban_nftexpiry}` : '';
 	let allow_items = parse_rule_file(ALLOW_FILE);
-	let allow_set = {};
-	for (let it in allow_items) allow_set[it.value] = true;
+	let allow_list = [];
+	let allow_seen = {};
+	function add_allow_protect(entry) {
+		let e = trim(entry ?? '');
+		if (!e || (!is_ipv4(e) && !is_ipv6(e))) return;
+		let key = norm_host_ip(e);
+		if (!allow_seen[key]) {
+			allow_seen[key] = true;
+			push(allow_list, e);
+		}
+	}
+	for (let it in allow_items) add_allow_protect(it.value);
+	for (let dom in keys(state.ddns_cache.allowlist ?? {})) {
+		for (let x in (state.ddns_cache.allowlist[dom].v4 ?? [])) add_allow_protect(x);
+		for (let x in (state.ddns_cache.allowlist[dom].v6 ?? [])) add_allow_protect(x);
+	}
+	for (let u in (state.active_uplink ?? [])) add_allow_protect(u);
+	if (length(state.cfg.ban_allowurl ?? []) > 0) {
+		let raw_url = read_file_safe(`${get_cache_dir(state.cfg)}/allowurl.txt`);
+		if (raw_url) {
+			let parsed_url = parse_feed_ips(raw_url);
+			for (let x in (parsed_url.v4 ?? [])) add_allow_protect(x);
+			for (let x in (parsed_url.v6 ?? [])) add_allow_protect(x);
+		}
+	}
+	function is_ip_allowlisted(cand) {
+		for (let ae in allow_list) {
+			if (ip_in_cidr(cand, ae)) return true;
+		}
+		return false;
+	}
 
 	for (let entry in entries) {
 		let id = entry.id ?? entry.time;
@@ -1816,7 +1978,7 @@ function log_monitor_tick() {
 				is_v6 = true;
 			}
 		}
-		if (!ip || is_private_or_reserved(ip) || (ip in allow_set)) continue;
+		if (!ip || is_private_or_reserved(ip) || is_ip_allowlisted(ip)) continue;
 
 		let hits = state.log_windows[ip] ?? [];
 		hits = filter(hits, t => (now - t) <= win);
@@ -1827,6 +1989,7 @@ function log_monitor_tick() {
 			let ban_target = ip;
 			if (state.cfg.ban_autoblocksubnet == '1')
 				ban_target = is_v6 ? to_subnet_64(ip) : to_subnet_24(ip);
+			if (is_ip_allowlisted(ban_target)) continue;
 			if (!(ban_target in state.auto_blocked)) {
 				state.auto_blocked[ban_target] = now;
 				let set_name = is_v6 ? 'blocklist.v6' : 'blocklist.v4';
@@ -2089,6 +2252,169 @@ function build_status_payload() {
 	};
 }
 
+let pending_ddns_timers = {};
+
+function collect_active_ddns_ips(list_name, skip_dom) {
+	let v4 = {};
+	let v6 = {};
+	let cache = state.ddns_cache[list_name] ?? {};
+	for (let dom in keys(cache)) {
+		if (skip_dom && lc(dom) == lc(skip_dom)) continue;
+		for (let ip in (cache[dom].v4 ?? [])) v4[norm_host_ip(ip)] = true;
+		for (let ip in (cache[dom].v6 ?? [])) v6[norm_host_ip(ip)] = true;
+	}
+	return { v4, v6 };
+}
+
+function get_nft_existing_map(set_name) {
+	let existing = {};
+	for (let s in get_nft_sets()) {
+		if (s.name != set_name || type(s.elem) != 'array') continue;
+		for (let el in s.elem) {
+			let pe = parse_nft_element(el);
+			if (pe.val) existing[lc(pe.val)] = true;
+		}
+	}
+	return existing;
+}
+
+function resolve_single_ddns_async(list_name, dom) {
+	let enabled = (list_name == 'allowlist')
+		? (state.cfg.ban_autoallowlist == '1')
+		: (state.cfg.ban_autoblocklist == '1');
+	let res = resolve_domain(dom, state.cfg.ban_resolver);
+	let fpath = list_name == 'allowlist' ? ALLOW_FILE : BLOCK_FILE;
+	let still_present = false;
+	for (let it in parse_rule_file(fpath)) {
+		if (lc(it.value) == dom) {
+			still_present = true;
+			break;
+		}
+	}
+	if (!still_present) {
+		delete state.ddns_cache[list_name][dom];
+		return;
+	}
+	state.ddns_cache[list_name][dom] = res;
+	if (state.status == 'active' && enabled) {
+		let cmd = '';
+		if (length(res.v4)) cmd += `add element inet secbox ${list_name}.v4 { ${join(', ', res.v4)} }\n`;
+		if (length(res.v6)) cmd += `add element inet secbox ${list_name}.v6 { ${join(', ', res.v6)} }\n`;
+		if (cmd) {
+			nft_exec(cmd, state.cfg.ban_nftretry);
+			log_info(sprintf('DDNS async resolve [%s] %s: +%d v4, +%d v6',
+				list_name, dom, length(res.v4), length(res.v6)));
+		}
+		if (list_name == 'allowlist') {
+			let resolved_ips = [];
+			for (let x in res.v4) push(resolved_ips, x);
+			for (let x in res.v6) push(resolved_ips, x);
+			clear_autoblocked_if_allowlisted(resolved_ips);
+			let cnt = 0;
+			if (state.cfg.ban_autoallowuplink != 'disable') cnt += length(state.active_uplink ?? []);
+			for (let d in keys(state.ddns_cache.allowlist)) {
+				cnt += length(state.ddns_cache.allowlist[d].v4 ?? []) + length(state.ddns_cache.allowlist[d].v6 ?? []);
+			}
+			state.autoadd_allow = cnt;
+		}
+		update_stats();
+	}
+}
+
+function apply_single_rule_add(list_name, val) {
+	if (is_domain(val)) {
+		let dom = lc(val);
+		if (!state.ddns_cache[list_name]) state.ddns_cache[list_name] = {};
+		state.ddns_cache[list_name][dom] = { v4: [], v6: [] };
+		let key = `${list_name}:${dom}`;
+		if (pending_ddns_timers[key]) pending_ddns_timers[key].cancel();
+		pending_ddns_timers[key] = uloop.timer(10, function () {
+			delete pending_ddns_timers[key];
+			resolve_single_ddns_async(list_name, dom);
+		});
+		return true;
+	}
+	if (state.status != 'active') return false;
+	let set_name = '';
+	let elem = val;
+	if (is_ipv4(val)) set_name = `${list_name}.v4`;
+	else if (is_ipv6(val)) { set_name = `${list_name}.v6`; elem = lc(val); }
+	else if (is_mac(val)) { set_name = `${list_name}.4MAC`; elem = lc(val); }
+	if (set_name) {
+		nft_exec(`add element inet secbox ${set_name} { ${elem} }\n`, state.cfg.ban_nftretry);
+		if (list_name == 'allowlist' && (is_ipv4(val) || is_ipv6(val))) {
+			clear_autoblocked_if_allowlisted([elem]);
+		}
+		update_stats();
+	}
+	return false;
+}
+
+function apply_single_rule_del(list_name, val, next_items) {
+	let dval = lc(trim(val));
+	if (is_domain(dval)) {
+		let old = state.ddns_cache[list_name]?.[dval] ?? null;
+		if (state.ddns_cache[list_name]) delete state.ddns_cache[list_name][dval];
+		if (state.status == 'active' && old) {
+			let remain_c = classify_rules(next_items);
+			let prot = collect_protected_ips(list_name, remain_c, null);
+			let other_ddns = collect_active_ddns_ips(list_name, dval);
+			let del_v4 = [];
+			let del_v6 = [];
+			for (let ip in (old.v4 ?? [])) {
+				let nip = norm_host_ip(ip);
+				if (!(nip in prot.v4) && !(nip in other_ddns.v4)) push(del_v4, ip);
+			}
+			for (let ip in (old.v6 ?? [])) {
+				let nip = norm_host_ip(ip);
+				if (!(nip in prot.v6) && !(nip in other_ddns.v6)) push(del_v6, ip);
+			}
+			if (length(del_v4)) safe_nft_delete_elements(`${list_name}.v4`, del_v4, get_nft_existing_map(`${list_name}.v4`));
+			if (length(del_v6)) safe_nft_delete_elements(`${list_name}.v6`, del_v6, get_nft_existing_map(`${list_name}.v6`));
+			if (list_name == 'allowlist') {
+				let cnt = (state.cfg.ban_autoallowlist == '1' && state.cfg.ban_autoallowuplink != 'disable') ? length(state.active_uplink ?? []) : 0;
+				for (let d in keys(state.ddns_cache.allowlist)) {
+					cnt += length(state.ddns_cache.allowlist[d].v4 ?? []) + length(state.ddns_cache.allowlist[d].v6 ?? []);
+				}
+				state.autoadd_allow = cnt;
+			}
+			update_stats();
+		}
+		return;
+	}
+	if (state.status != 'active') return;
+	let remain_c = classify_rules(next_items);
+	let prot = collect_protected_ips(list_name, remain_c, null);
+	let ddns_ips = collect_active_ddns_ips(list_name, null);
+	let nval = norm_host_ip(dval);
+	if (is_ipv4(dval)) {
+		if (!(nval in prot.v4) && !(nval in ddns_ips.v4)) {
+			safe_nft_delete_elements(`${list_name}.v4`, [dval], get_nft_existing_map(`${list_name}.v4`));
+			if (index(dval, '/') >= 0) {
+				let restore = [];
+				for (let x in keys(prot.v4)) if (ip_in_cidr(x, dval)) push(restore, x);
+				for (let x in keys(ddns_ips.v4)) if (ip_in_cidr(x, dval) && !(x in restore)) push(restore, x);
+				if (length(restore)) nft_exec(`add element inet secbox ${list_name}.v4 { ${join(', ', restore)} }\n`, state.cfg.ban_nftretry);
+			}
+		}
+	} else if (is_ipv6(dval)) {
+		if (!(nval in prot.v6) && !(nval in ddns_ips.v6)) {
+			safe_nft_delete_elements(`${list_name}.v6`, [dval], get_nft_existing_map(`${list_name}.v6`));
+			if (index(dval, '/') >= 0) {
+				let restore = [];
+				for (let x in keys(prot.v6)) if (ip_in_cidr(x, dval)) push(restore, x);
+				for (let x in keys(ddns_ips.v6)) if (ip_in_cidr(x, dval) && !(x in restore)) push(restore, x);
+				if (length(restore)) nft_exec(`add element inet secbox ${list_name}.v6 { ${join(', ', restore)} }\n`, state.cfg.ban_nftretry);
+			}
+		}
+	} else if (is_mac(dval)) {
+		if (!(dval in remain_c.mac))
+			safe_nft_delete_elements(`${list_name}.4MAC`, [dval], get_nft_existing_map(`${list_name}.4MAC`));
+	}
+	state.autoadd_block = length(keys(state.auto_blocked));
+	update_stats();
+}
+
 conn.publish('luci.secbox', {
 	status: {
 		args: { ubus_rpc_session: 'string' },
@@ -2275,8 +2601,8 @@ conn.publish('luci.secbox', {
 			}
 			unshift(items, { value: val, comment: cmt });
 			write_rule_file(fpath, items);
-			if (state.status == 'active') reload_local_sets();
-			return { ok: true };
+			let pending = apply_single_rule_add(list_name, val);
+			return { ok: true, pending };
 		}
 	},
 	del_rule: {
@@ -2294,7 +2620,7 @@ conn.publish('luci.secbox', {
 				state.autoadd_block = length(keys(state.auto_blocked));
 				unbanned = 1;
 			}
-			if (state.status == 'active') reload_local_sets();
+			apply_single_rule_del(list_name, val, next);
 			return { ok: true, removed: (length(items) - length(next)) + unbanned };
 		}
 	},
