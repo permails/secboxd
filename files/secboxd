@@ -196,7 +196,7 @@ function load_config() {
 		ban_fetchretry: fretry,
 		ban_fetchinsecure: g.ban_fetchinsecure ?? '0',
 		ban_nftcount: g.ban_nftcount ?? '0',
-		ban_map: g.ban_map ?? '0',
+		ban_map: g.ban_map ?? '1',
 		ban_deduplicate: g.ban_deduplicate ?? '1',
 		ban_nftpriority: validate_nft_prio(g.ban_nftpriority),
 		ban_nftpolicy: validate_nft_policy(trim(g.ban_nftpolicy ?? 'memory')),
